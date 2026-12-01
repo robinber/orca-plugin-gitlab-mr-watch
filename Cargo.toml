@@ -1,0 +1,49 @@
+[package]
+name = "gitlab-mr-watch"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Read-only GitLab merge request watcher that hands new activity to an Orca bot."
+license = "0BSD"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.9", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", default-features = false, features = ["serde", "std", "v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.rustdoc]
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+allow_attributes_without_reason = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+map_err_ignore = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+strip = "debuginfo"

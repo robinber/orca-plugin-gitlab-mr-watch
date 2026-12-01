@@ -1,0 +1,444 @@
+// Runs the built plugin in the worker host of the installed Orca, without loading it into Orca.
+//
+// The worker is forked as Orca 1.4.279 forks it: same entry point, Electron as Node, reduced
+// environment, IPC protocol and kill delay. This script answers its host calls.
+//   node scripts/check-plugin-host.mjs                  simulated GitLab and bots, temporary state
+//   node scripts/check-plugin-host.mjs --real <host>    real glab and orca, read-only: bot list, dry run
+import assert from 'node:assert/strict'
+import { execFileSync, fork, spawnSync } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const ORCA = process.env.ORCA_APP ?? '/Applications/Orca.app'
+const ELECTRON = join(ORCA, 'Contents/MacOS/Orca')
+const HOST_ENTRY = join(ORCA, 'Contents/Resources/app.asar.unpacked/out/main/plugin-host-entry.js')
+const PLUGIN = join(dirname(fileURLToPath(import.meta.url)), '../plugin')
+const KEPT = ['HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'SSH_AUTH_SOCK']
+const ORCA_STOP_MS = 2_000
+
+/** The environment Orca gives a worker, with the PATH of an app started from the Finder. */
+function workerEnvironment() {
+  const kept = KEPT.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : []))
+  return {
+    ...Object.fromEntries(kept),
+    PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+    GIT_TERMINAL_PROMPT: '0',
+    ELECTRON_RUN_AS_NODE: '1'
+  }
+}
+
+async function startWorker(pluginRoot, data) {
+  const manifest = JSON.parse(readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
+  const child = fork(HOST_ENTRY, [], {
+    execPath: ELECTRON,
+    execArgv: [],
+    env: workerEnvironment(),
+    cwd: '/',
+    serialization: 'advanced',
+    stdio: ['ignore', 'inherit', 'inherit', 'ipc']
+  })
+  const worker = { child, views: [], statusBar: [], logs: [], ready: null }
+  const waiting = new Map()
+  let nextId = 0
+  /** Orca tells the worker of every change, its own included, before it answers. */
+  const changeSetting = (key, value) => {
+    data.settings[key] = value
+    const payload = { area: 'settings', key }
+    child.send({ orca: 1, kind: 'evt', event: 'data.changed', payload })
+  }
+  const answers = {
+    'settings.get': () => ({ settings: data.settings }),
+    'settings.set': ({ key, value }) => {
+      changeSetting(key, value)
+      return { ok: true }
+    },
+    'storage.get': ({ key }) => ({ value: data.storage[key] ?? null }),
+    'storage.set': ({ key, value }) => {
+      data.storage[key] = value
+      return { ok: true }
+    },
+    'statusBar.update': (item) => {
+      worker.statusBar.push(item)
+      return { ok: true }
+    }
+  }
+  const ready = new Promise((resolve, reject) => {
+    child.on('exit', (code) => reject(new Error(`worker exited before ready (${code})`)))
+    child.on('message', (message) => {
+      if (message.kind === 'req') {
+        const answer = answers[message.method]
+        assert.ok(answer, `unexpected host call ${message.method}`)
+        child.send({ orca: 1, kind: 'res', id: message.id, result: answer(message.params) })
+      } else if (message.kind === 'res') {
+        const { resolve: done, reject: fail } = waiting.get(message.id)
+        waiting.delete(message.id)
+        if (message.error) {
+          fail(new Error(message.error.message))
+        } else {
+          done(message.result)
+        }
+      } else if (message.event === 'ready') {
+        resolve(message.payload.commands)
+      } else if (message.event === 'fatal') {
+        reject(new Error(message.payload.error))
+      } else if (message.event === 'log') {
+        worker.logs.push(message.payload.message)
+      } else if (message.event === 'panel.post') {
+        worker.views.push(message.payload.payload)
+      }
+    })
+  })
+  const request = (method, params) =>
+    new Promise((resolve, reject) => {
+      nextId += 1
+      waiting.set(nextId, { resolve, reject })
+      child.send({ orca: 1, kind: 'req', id: nextId, method, params })
+    })
+  worker.changeSetting = changeSetting
+  worker.panel = (name, input) =>
+    request('panel.request', {
+      name,
+      input,
+      panel: { id: 'p1', surface: 'panel', contributionId: 'watch' }
+    })
+  worker.command = (commandId) => request('command.invoke', { commandId })
+  worker.stop = async () => {
+    const began = Date.now()
+    const exited = new Promise((resolve) => child.once('exit', resolve))
+    child.send({ orca: 1, kind: 'evt', event: 'shutdown' })
+    const code = await exited
+    return { code, elapsed: Date.now() - began }
+  }
+  child.send({
+    orca: 1,
+    kind: 'evt',
+    event: 'init',
+    payload: {
+      pluginId: `local.${manifest.id}`,
+      pluginRoot,
+      mainEntry: manifest.main,
+      grantedCapabilities: manifest.capabilities.map((capability) => capability.kind)
+    }
+  })
+  worker.commands = await ready
+  return worker
+}
+
+async function until(what, condition, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = condition()
+    if (value) {
+      return value
+    }
+    assert.ok(Date.now() < deadline, `timed out: ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+}
+
+function defaultSettings() {
+  const manifest = JSON.parse(readFileSync(join(PLUGIN, 'orca-plugin.json'), 'utf8'))
+  return Object.fromEntries(manifest.contributes.settings.map(({ key, default: value }) => [key, value]))
+}
+
+const passed = (what) => console.log(`ok  ${what}`)
+
+/** Real glab and orca, in read-only operations that record nothing. */
+async function checkRealTools(host) {
+  assert.ok(host, 'name the GitLab host: --real <host>')
+  const state = join(homedir(), 'Library/Application Support/gitlab-mr-watch')
+  const hadState = existsSync(state)
+  // A scan that just ended keeps the periodic one away.
+  const settings = { ...defaultSettings(), gitlabHost: host }
+  const lastScan = { status: 'ok', host, finishedAt: Date.now(), alerts: [], errors: [], pending: 0 }
+  const worker = await startWorker(PLUGIN, { settings, storage: { lastScan } })
+  try {
+    const { bots } = await worker.panel('bots.list')
+    assert.ok(bots.every((bot) => typeof bot.id === 'string' && typeof bot.name === 'string'))
+    passed(`bots.list through the app's own orca: ${bots.length} bots`)
+    await worker.panel('watch.scan', { mode: 'dryRun' })
+    const view = await until('dry run', () => worker.views.find((each) => each.lastDryRun), 300_000)
+    const { status, authored, reviews, baseline, errors } = view.lastDryRun
+    console.log({ status, authored, reviews, baseline, errors })
+    assert.notEqual(status, 'failed')
+    passed('dry run through the real glab')
+    assert.equal(existsSync(state), hadState)
+    passed('no state was created')
+  } finally {
+    await worker.stop()
+  }
+}
+
+const GLAB = `#!/bin/sh
+here=$(dirname "$0")
+for endpoint in "$@"; do :; done
+echo $$ >> "$here/glab.pids"
+echo "$*" >> "$here/glab.log"
+[ -f "$here/hang" ] && exec sleep 120
+case "$endpoint" in
+  user) echo '{"id":1,"username":"moi"}' ;;
+  merge_requests*author_id=1*) cat "$here/mr.json" ;;
+  merge_requests*) ;;
+  */notes*) cat "$here/notes.ndjson" ;;
+  *) echo '{"head_pipeline":null}' ;;
+esac
+`
+const FAKE_ORCA = `#!/bin/sh
+here=$(dirname "$0")
+case "$1" in
+  bot) echo '{"ok":true,"result":{"bots":[{"id":"bot-simule","name":"Simulé","paused":false}]}}' ;;
+  *) printf '%s\\n' "$@" >> "$here/sent.log"; cat >> "$here/sent.log"
+     echo '{"ok":true,"result":{"messageId":"msg_simule"}}' ;;
+esac
+`
+/** Points the engine at the stand-ins instead of the tools the worker found. */
+const engineWrapper = (engine, folder) => `#!/bin/sh
+for arg; do shift; case "$arg" in --orca=*) ;; *) set -- "$@" "$arg" ;; esac; done
+if [ "$1" = scan ]; then set -- "$@" --glab='${folder}/glab' --state-dir='${folder}/state'; fi
+echo $$ >> '${folder}/engine.pids'
+exec '${engine}' "$@" --orca='${folder}/orca'
+`
+
+function simulation() {
+  const folder = mkdtempSync(join(tmpdir(), 'mr-watch-host-'))
+  const write = (name, text, mode = 0o644) => {
+    writeFileSync(join(folder, name), text)
+    chmodSync(join(folder, name), mode)
+  }
+  cpSync(PLUGIN, join(folder, 'plugin'), { recursive: true })
+  write('glab', GLAB, 0o755)
+  write('orca', FAKE_ORCA, 0o755)
+  write('plugin/bin/gitlab-mr-watch', engineWrapper(join(PLUGIN, 'bin/gitlab-mr-watch'), folder), 0o644)
+  write('notes.ndjson', '')
+  write(
+    'mr.json',
+    JSON.stringify({
+      id: 10,
+      iid: 10,
+      project_id: 3,
+      title: 'MARQUEUR-TITRE',
+      web_url: 'https://gitlab.example/g/p/-/merge_requests/10',
+      author: { id: 1, username: 'moi' },
+      references: { full: 'g/p!10' }
+    })
+  )
+  const pids = (name) =>
+    existsSync(join(folder, name))
+      ? readFileSync(join(folder, name), 'utf8').trim().split('\n').map(Number)
+      : []
+  return { folder, write, pids, root: join(folder, 'plugin') }
+}
+
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function checkSimulated() {
+  const sim = simulation()
+  const data = {
+    settings: { ...defaultSettings(), gitlabHost: 'gitlab.example', botId: 'bot-simule' },
+    storage: {}
+  }
+  try {
+    let worker = await startWorker(sim.root, data)
+    assert.deepEqual(worker.commands.sort(), ['dry-run', 'scan-now'])
+    passed('the worker activates and registers its commands')
+    assert.equal(worker.statusBar.at(-1).text, 'MR')
+
+    const first = await until('first periodic scan', () => worker.views.find((each) => each.lastScan))
+    assert.equal(first.lastScan.status, 'ok', first.lastScan.errors.join())
+    assert.equal(first.lastScan.baseline, true)
+    assert.equal(existsSync(join(sim.folder, 'sent.log')), false)
+    await until('the status bar', () => /^MR \d\d:\d\d$/.test(worker.statusBar.at(-1).text))
+    passed('the first scan runs by itself, silently, and dates the status bar item')
+
+    sim.write(
+      'notes.ndjson',
+      JSON.stringify({
+        id: 100,
+        system: false,
+        body: 'MARQUEUR-NOTE',
+        author: { id: 2, username: 'marqueur-auteur' }
+      })
+    )
+    assert.match(await worker.command('dry-run'), /1 alerte à envoyer/)
+    assert.equal(existsSync(join(sim.folder, 'sent.log')), false)
+    passed('a dry run sends nothing')
+
+    assert.match(await worker.command('scan-now'), /1 alerte envoyée/)
+    const sent = readFileSync(join(sim.folder, 'sent.log'), 'utf8')
+    for (const line of ['--from\ngitlab-mr-watch\n', '--to\nbot:bot-simule\n', '--type\nhandoff\n']) {
+      assert.ok(sent.includes(line), sent)
+    }
+    assert.ok(sent.includes('--subject\nGitLab projet 3 MR !10 : 1 nouveau commentaire\n'), sent)
+    assert.ok(sent.includes('Lien : https://gitlab.example/g/p/-/merge_requests/10\n'), sent)
+    assert.doesNotMatch(sent, /marqueur/i)
+    assert.match(await worker.command('scan-now'), /0 alerte envoyée/)
+    passed('the status bar command hands the news to the selected bot, once, without GitLab text')
+
+    sim.write('hang', '')
+    await worker.panel('watch.scan', { mode: 'live' })
+    const known = sim.pids('glab.pids').length
+    await until('a hanging glab', () => sim.pids('glab.pids').length >= known && isRunning(sim.pids('glab.pids').at(-1)))
+    const stopped = await worker.stop()
+    assert.equal(stopped.code, 0)
+    assert.ok(stopped.elapsed < ORCA_STOP_MS, `${stopped.elapsed} ms`)
+    assert.ok([...sim.pids('engine.pids'), ...sim.pids('glab.pids')].every((pid) => !isRunning(pid)))
+    passed(`disabling during a scan ends the worker, engine and glab (${stopped.elapsed} ms)`)
+
+    worker = await startWorker(sim.root, data)
+    await worker.panel('watch.scan', { mode: 'live' })
+    const before = sim.pids('glab.pids').length
+    await until('a hanging glab', () => sim.pids('glab.pids').length > before - 1 && isRunning(sim.pids('glab.pids').at(-1)))
+    worker.child.kill('SIGKILL')
+    await until(
+      'the engine of a killed worker to stop',
+      () => [...sim.pids('engine.pids'), ...sim.pids('glab.pids')].every((pid) => !isRunning(pid)),
+      5_000
+    )
+    passed('a killed worker leaves no engine or glab behind')
+  } finally {
+    rmSync(sim.folder, { recursive: true, force: true })
+  }
+}
+
+/** The settings the manifest gives, then what a person does first. */
+async function checkNewInstallation() {
+  const sim = simulation()
+  const data = { settings: defaultSettings(), storage: {} }
+  let worker
+  try {
+    worker = await startWorker(sim.root, data)
+    const { bots } = await worker.panel('bots.list')
+    assert.deepEqual(bots, [{ id: 'bot-simule', name: 'Simulé', paused: false }])
+    worker.changeSetting('botId', bots[0].id)
+    await until('the bot', () => worker.views.at(-1).botId === 'bot-simule')
+    for (const id of worker.commands) {
+      assert.match(await worker.command(id), /indique d'abord l'hôte GitLab/)
+    }
+    const { host, running, nextScanAt } = await worker.panel('watch.scan', { mode: 'live' })
+    assert.deepEqual({ host, running, nextScanAt }, { host: '', running: null, nextScanAt: null })
+    await assert.rejects(worker.panel('settings.save', { host: '' }), /Indique un nom/)
+    // Longer than the delay before a first scan.
+    await new Promise((resolve) => setTimeout(resolve, 3_000))
+    assert.deepEqual(sim.pids('glab.pids'), [])
+    assert.equal(existsSync(join(sim.folder, 'state')), false)
+    passed('a new installation lists the bots, and reads no GitLab before a host is named')
+
+    await worker.panel('settings.save', { host: 'gitlab.example' })
+    const first = await until('first scan', () => worker.views.find((each) => each.lastScan))
+    assert.equal(first.lastScan.status, 'ok', first.lastScan.errors.join())
+    assert.equal(first.lastScan.baseline, true)
+    const calls = readFileSync(join(sim.folder, 'glab.log'), 'utf8').trim().split('\n')
+    assert.ok(calls.every((call) => call.startsWith('api --hostname gitlab.example ')), calls.join())
+    assert.equal(existsSync(join(sim.folder, 'sent.log')), false)
+    passed('naming a host starts its first scan, silently')
+
+    await worker.stop()
+    worker = await startWorker(sim.root, data)
+    const restarted = await worker.panel('watch.get')
+    assert.equal(restarted.host, 'gitlab.example')
+    assert.equal(restarted.botId, 'bot-simule')
+    assert.equal(restarted.lastScan.baseline, true)
+    passed('the first host and bot survive a restart')
+  } finally {
+    await worker?.stop()
+    rmSync(sim.folder, { recursive: true, force: true })
+  }
+}
+
+const OTHER_HOST = 'gitlab.autre.example:8443'
+
+/** What the panel saves, as its requests reach the worker. */
+async function checkSettings() {
+  const sim = simulation()
+  const data = {
+    settings: { ...defaultSettings(), gitlabHost: 'gitlab.example', intervalMinutes: 5, botId: '' },
+    storage: {}
+  }
+  const read = (name) => readFileSync(join(sim.folder, name), 'utf8')
+  const state = (host) => join(sim.folder, 'state', host, '1/state.json')
+  const note = (id) => JSON.stringify({ id, system: false, body: 'x', author: { id: 2, username: 'a' } })
+  const minutesPlanned = ({ nextScanAt, lastScan }) =>
+    Math.round((nextScanAt - lastScan.finishedAt) / 60_000)
+  let worker
+  try {
+    worker = await startWorker(sim.root, data)
+    await until('first scan', () => worker.views.find((each) => each.lastScan && !each.running))
+    assert.equal(minutesPlanned(await worker.panel('watch.get')), 5)
+
+    const saved = await worker.panel('settings.save', { intervalMinutes: 240 })
+    assert.equal(minutesPlanned(saved), 240)
+    assert.equal(data.settings.intervalMinutes, 240)
+    worker.changeSetting('intervalMinutes', 60)
+    await until('the plan to follow', () => minutesPlanned(worker.views.at(-1)) === 60)
+    passed('a new interval, from the panel or from Orca settings, moves the next scan')
+
+    for (const change of [{ intervalMinutes: 0 }, { intervalMinutes: 241 }, { host: 'https://x/' }]) {
+      await assert.rejects(worker.panel('settings.save', change), /Indique un nom/)
+    }
+    assert.equal(data.settings.intervalMinutes, 60)
+    assert.equal(data.settings.gitlabHost, 'gitlab.example')
+    passed('a refused value is explained and not saved')
+
+    sim.write('notes.ndjson', note(100))
+    assert.match(await worker.command('scan-now'), /1 en attente/)
+    const before = readFileSync(state('gitlab.example'))
+    sim.write('glab.log', '')
+    const moved = await worker.panel('settings.save', { host: OTHER_HOST })
+    assert.equal(moved.lastScan, null)
+    assert.equal(read('glab.log'), '', 'saving reads nothing')
+    worker.changeSetting('botId', 'bot-simule')
+    await until('the bot', () => worker.views.at(-1).botId === 'bot-simule')
+    assert.match(await worker.command('scan-now'), /0 alerte envoyée. Premier relevé/)
+    const calls = read('glab.log').trim().split('\n')
+    assert.ok(calls.every((call) => call.startsWith(`api --hostname ${OTHER_HOST} `)), calls.join())
+    assert.equal(existsSync(join(sim.folder, 'sent.log')), false)
+    assert.ok(existsSync(state(OTHER_HOST.replace(':', '_'))))
+    assert.deepEqual(readFileSync(state('gitlab.example')), before)
+    passed('the next scan reads the new host, with its own first reading')
+
+    await worker.stop()
+    worker = await startWorker(sim.root, data)
+    const restarted = await worker.panel('watch.get')
+    assert.equal(restarted.host, OTHER_HOST)
+    assert.equal(restarted.intervalMinutes, 60)
+    assert.equal(minutesPlanned(restarted), 60)
+    passed('host, interval and plan survive a restart')
+
+    const back = await worker.panel('settings.save', { host: 'gitlab.example' })
+    assert.equal(back.lastScan.pending, 1)
+    assert.match(await worker.command('scan-now'), /1 alerte envoyée/)
+    assert.equal(read('sent.log').split('--type\nhandoff\n').length - 1, 1)
+    passed('the alerts of a host wait until it is selected again')
+  } finally {
+    await worker?.stop()
+    rmSync(sim.folder, { recursive: true, force: true })
+  }
+}
+
+if (process.versions.electron) {
+  execFileSync(join(PLUGIN, 'bin/gitlab-mr-watch'), ['--version'])
+  const real = process.argv.indexOf('--real')
+  if (real !== -1) {
+    await checkRealTools(process.argv[real + 1])
+  } else {
+    await checkNewInstallation()
+    await checkSimulated()
+    await checkSettings()
+  }
+} else {
+  // Orca's IPC serialization needs the same runtime on both ends.
+  const { status } = spawnSync(ELECTRON, process.argv.slice(1), {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: 'inherit'
+  })
+  process.exitCode = status ?? 1
+}

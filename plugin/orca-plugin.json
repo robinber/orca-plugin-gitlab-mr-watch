@@ -1,0 +1,63 @@
+{
+  "manifestVersion": 2,
+  "id": "gitlab-mr-watch",
+  "name": "GitLab MR Watch",
+  "version": "0.3.0",
+  "description": "Suit tes merge requests GitLab et transmet les nouveautés à un bot Orca.",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [{ "kind": "settings:own" }, { "kind": "storage:own" }],
+  "contributes": {
+    "panels": [
+      {
+        "id": "watch",
+        "title": "GitLab MR Watch",
+        "icon": "branch",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "scan-now", "title": "GitLab MR Watch : scanner maintenant" },
+      { "id": "dry-run", "title": "GitLab MR Watch : scan à blanc" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "last-scan",
+        "text": "MR",
+        "icon": "branch",
+        "tooltip": "GitLab MR Watch : aucun scan pour l'instant",
+        "command": "scan-now"
+      }
+    ],
+    "settings": [
+      {
+        "key": "gitlabHost",
+        "title": "Hôte GitLab",
+        "description": "Nom d'hôte auquel glab est connecté, sans https://. Sans hôte, aucun scan n'est lancé.",
+        "type": "string",
+        "default": "",
+        "placeholder": "gitlab.example.com",
+        "maxLength": 260
+      },
+      {
+        "key": "intervalMinutes",
+        "title": "Intervalle entre deux scans (minutes)",
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 240
+      },
+      {
+        "key": "botId",
+        "title": "Bot destinataire (ID)",
+        "description": "Choisi dans le panneau GitLab MR Watch.",
+        "type": "string",
+        "default": "",
+        "maxLength": 128
+      }
+    ]
+  }
+}

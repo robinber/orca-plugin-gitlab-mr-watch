@@ -1,0 +1,26 @@
+[graph]
+targets = ["aarch64-apple-darwin"]
+
+[advisories]
+version = 2
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+confidence-threshold = 0.9
+
+[[licenses.exceptions]]
+crate = "gitlab-mr-watch"
+allow = ["0BSD"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[bans.std-replacements]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

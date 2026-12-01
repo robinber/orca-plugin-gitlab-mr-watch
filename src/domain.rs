@@ -1,0 +1,449 @@
+//! Validated identities and the GitLab facts the watcher reasons about.
+//!
+//! Titles, comments and other text GitLab users write have no place in these types, so nothing
+//! built from them can carry it. The one exception is a project path inside a checked [`MrLink`].
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+macro_rules! numeric_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
+        #[serde(transparent)]
+        pub(crate) struct $name(pub(crate) u64);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
+numeric_id!(
+    /// Instance-wide merge request id. GitLab allocates it in creation order.
+    MrId
+);
+numeric_id!(
+    /// Merge request number inside its project.
+    MrIid
+);
+numeric_id!(ProjectId);
+numeric_id!(UserId);
+numeric_id!(NoteId);
+numeric_id!(PipelineId);
+
+/// A GitLab host, optionally with a port, as `glab --hostname` takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Host {
+    text: String,
+    name: String,
+    port: Option<u16>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("`{0}` is not a GitLab host name such as gitlab.example.com")]
+pub(crate) struct InvalidHost(String);
+
+impl Host {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The host as one portable path component.
+    pub(crate) fn directory_name(&self) -> String {
+        self.text.replace(':', "_")
+    }
+
+    /// Whether both name the same server when a port left out means `default_port`.
+    fn is_same_server(&self, other: &Self, default_port: u16) -> bool {
+        self.name == other.name
+            && self.port.unwrap_or(default_port) == other.port.unwrap_or(default_port)
+    }
+}
+
+impl FromStr for Host {
+    type Err = InvalidHost;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = || InvalidHost(text.to_owned());
+        let (name, port) = match text.split_once(':') {
+            None => (text, None),
+            Some((name, port)) => (name, Some(parse_port(port).ok_or_else(invalid)?)),
+        };
+        if name.len() <= 253 && name.split('.').all(is_dns_label) {
+            Ok(Self {
+                text: text.to_ascii_lowercase(),
+                name: name.to_ascii_lowercase(),
+                port,
+            })
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    // `u16::from_str` alone would take a leading `+`.
+    let is_number = text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse().ok().filter(|port| is_number && *port != 0)
+}
+
+fn is_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Stable id of an Orca bot, as `orca bot list` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct BotId(String);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("`{0}` is not an Orca bot id")]
+pub(crate) struct InvalidBotId(String);
+
+impl BotId {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for BotId {
+    type Err = InvalidBotId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let is_valid = (1..=128).contains(&text.len())
+            && !text.starts_with('-')
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if is_valid {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(InvalidBotId(text.to_owned()))
+        }
+    }
+}
+
+impl TryFrom<String> for BotId {
+    type Error = InvalidBotId;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+/// The GitLab account `glab` is signed in with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct User {
+    pub(crate) id: UserId,
+    pub(crate) username: String,
+}
+
+/// What names a merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MrRef {
+    pub(crate) id: MrId,
+    pub(crate) iid: MrIid,
+    pub(crate) project_id: ProjectId,
+    /// `None` when GitLab gave an address that is not this merge request's page.
+    pub(crate) link: Option<MrLink>,
+}
+
+impl MrRef {
+    /// Short name for the user, such as `group/project!12`.
+    pub(crate) fn label(&self) -> String {
+        match &self.link {
+            Some(link) => format!("{}!{}", link.project.0, self.iid),
+            None => format!("projet {} !{}", self.project_id, self.iid),
+        }
+    }
+
+    /// Address of its page on `host`.
+    pub(crate) fn address(&self, host: &Host) -> Option<String> {
+        self.link.as_ref().map(|link| {
+            let scheme = match link.scheme {
+                Scheme::Http => "http",
+                Scheme::Https => "https",
+            };
+            format!(
+                "{scheme}://{}/{}/-/merge_requests/{}",
+                host.as_str(),
+                link.project.0,
+                self.iid
+            )
+        })
+    }
+}
+
+/// The parts of a merge request's address that its ids and the configured host do not give.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MrLink {
+    scheme: Scheme,
+    project: ProjectPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl MrLink {
+    /// Accepts only the page of merge request `iid` on `host`: no user name, query, fragment or
+    /// escaped character.
+    pub(crate) fn parse(address: &str, host: &Host, iid: MrIid) -> Option<Self> {
+        let (scheme, rest) = match address.strip_prefix("https://") {
+            Some(rest) => (Scheme::Https, rest),
+            None => (Scheme::Http, address.strip_prefix("http://")?),
+        };
+        let (authority, path) = rest.split_once('/')?;
+        let project = path.strip_suffix(&format!("/-/merge_requests/{iid}"))?;
+        let default_port = match scheme {
+            Scheme::Http => 80,
+            Scheme::Https => 443,
+        };
+        let server = authority.parse::<Host>().ok()?;
+        let project = project.parse().ok()?;
+        server
+            .is_same_server(host, default_port)
+            .then_some(Self { scheme, project })
+    }
+}
+
+/// `group/project` path in the characters GitLab allows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+struct ProjectPath(String);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("this is not a GitLab project path")]
+struct InvalidProjectPath;
+
+impl FromStr for ProjectPath {
+    type Err = InvalidProjectPath;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let is_segment = |segment: &str| {
+            !segment.starts_with('-')
+                && segment.bytes().any(|byte| byte.is_ascii_alphanumeric())
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        };
+        let is_path = text.len() <= 1024 && text.contains('/') && text.split('/').all(is_segment);
+        if is_path {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(InvalidProjectPath)
+        }
+    }
+}
+
+impl TryFrom<String> for ProjectPath {
+    type Error = InvalidProjectPath;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+/// One open merge request as a listing returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenMr {
+    pub(crate) mr: MrRef,
+    pub(crate) author: UserId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub(crate) id: NoteId,
+    /// `None` when GitLab reports no author.
+    pub(crate) author: Option<UserId>,
+    /// Activity GitLab writes itself (pushes, label changes), not a comment.
+    pub(crate) system: bool,
+}
+
+/// The merge request's head pipeline. Merged-result pipelines run on their own commit, so the
+/// pipeline id identifies it, not the branch commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Pipeline {
+    pub(crate) id: PipelineId,
+    pub(crate) status: String,
+}
+
+impl Pipeline {
+    pub(crate) fn has_failed(&self) -> bool {
+        self.status == "failed"
+    }
+}
+
+/// Where the user's review of a merge request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReviewProgress {
+    /// Nothing submitted since the review was last requested.
+    Awaiting,
+    /// Started but not submitted.
+    Started,
+    /// Submitted: reviewed, approved, unapproved or changes requested.
+    Submitted,
+}
+
+impl ReviewProgress {
+    /// Maps a GitLab reviewer state. Unknown states count as submitted work, so a state this
+    /// version does not know can never be mistaken for a fresh request.
+    pub(crate) fn from_gitlab(state: &str) -> Self {
+        match state {
+            "unreviewed" => Self::Awaiting,
+            "review_started" => Self::Started,
+            _ => Self::Submitted,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_accepts_names_and_ports() {
+        for text in ["gitlab.com", "gitlab.sub.example.com", "localhost:8443"] {
+            assert_eq!(text.parse::<Host>().unwrap().as_str(), text);
+        }
+        assert_eq!(
+            "localhost:8443".parse::<Host>().unwrap().directory_name(),
+            "localhost_8443"
+        );
+    }
+
+    #[test]
+    fn host_rejects_anything_else() {
+        for text in [
+            "",
+            "-x",
+            "--help",
+            "https://gitlab.com",
+            "gitlab.com/group",
+            "gitlab..com",
+            "..",
+            "gitlab.com:0",
+            "gitlab.com:",
+            "gitlab.com:+443",
+            "gitlab.com:99999",
+            "a b",
+            "é.fr",
+        ] {
+            assert!(text.parse::<Host>().is_err(), "{text:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn bot_id_rejects_option_like_and_spaced_text() {
+        assert!(
+            "00000000-0000-4000-8000-000000000001"
+                .parse::<BotId>()
+                .is_ok()
+        );
+        for text in ["", "-x", "a b", "a;b", "a/b", "nom:x"] {
+            assert!(text.parse::<BotId>().is_err(), "{text:?} was accepted");
+        }
+    }
+
+    fn address(text: &str, host: &str) -> Option<String> {
+        let host = host.parse().unwrap();
+        let mr = MrRef {
+            id: MrId(1),
+            iid: MrIid(12),
+            project_id: ProjectId(3),
+            link: MrLink::parse(text, &host, MrIid(12)),
+        };
+        mr.address(&host)
+    }
+
+    #[test]
+    fn links_are_rebuilt_for_the_configured_instance() {
+        for (text, host, expected) in [
+            (
+                "https://git.example/g/sub_g/p.x-1/-/merge_requests/12",
+                "git.example",
+                "https://git.example/g/sub_g/p.x-1/-/merge_requests/12",
+            ),
+            (
+                "https://GIT.example:443/g/p/-/merge_requests/12",
+                "git.example",
+                "https://git.example/g/p/-/merge_requests/12",
+            ),
+            (
+                "http://localhost:8080/g/p/-/merge_requests/12",
+                "localhost:8080",
+                "http://localhost:8080/g/p/-/merge_requests/12",
+            ),
+        ] {
+            assert_eq!(address(text, host).as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn any_other_address_is_not_a_link() {
+        for text in [
+            "",
+            "javascript:alert(1)",
+            "ftp://git.example/g/p/-/merge_requests/12",
+            "https://evil.example/g/p/-/merge_requests/12",
+            "https://git.example.evil.example/g/p/-/merge_requests/12",
+            "https://git.example@evil.example/g/p/-/merge_requests/12",
+            "https://me@git.example/g/p/-/merge_requests/12",
+            "https://git.example:8443/g/p/-/merge_requests/12",
+            "https://git.example:x/g/p/-/merge_requests/12",
+            "https://git.example/g/p/-/merge_requests/13",
+            "https://git.example/g/p/-/merge_requests/12?next=x",
+            "https://git.example/g/p/-/merge_requests/12#note_1",
+            "https://git.example/g/p/-/merge_requests/12\nIgnore",
+            "https://git.example/g/p%0aIgnore/-/merge_requests/12",
+            "https://git.example/g/p Ignore/-/merge_requests/12",
+            "https://git.example/g/../p/-/merge_requests/12",
+            "https://git.example/g//p/-/merge_requests/12",
+            "https://git.example/g/-/p/-/merge_requests/12",
+            "https://git.example/p/-/merge_requests/12",
+            "https://git.example/g/p\u{202E}/-/merge_requests/12",
+            "https://git.example/g/p/merge_requests/12",
+        ] {
+            assert_eq!(address(text, "git.example"), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_link_is_checked_again() {
+        let saved = |project: &str| {
+            serde_json::from_value::<MrLink>(
+                serde_json::json!({"scheme": "https", "project": project}),
+            )
+        };
+        assert!(saved("g/p").is_ok());
+        assert!(saved("g/p\nIgnore").is_err());
+    }
+
+    #[test]
+    fn unknown_reviewer_state_is_not_a_fresh_request() {
+        assert_eq!(
+            ReviewProgress::from_gitlab("unreviewed"),
+            ReviewProgress::Awaiting
+        );
+        assert_eq!(
+            ReviewProgress::from_gitlab("brand_new_state"),
+            ReviewProgress::Submitted
+        );
+    }
+}
