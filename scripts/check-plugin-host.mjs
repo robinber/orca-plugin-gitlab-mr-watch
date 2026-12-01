@@ -129,7 +129,7 @@ async function startWorker(pluginRoot, data) {
 async function until(what, condition, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const value = condition()
+    const value = await condition()
     if (value) {
       return value
     }
@@ -179,12 +179,24 @@ echo "$*" >> "$here/glab.log"
 [ -f "$here/hang" ] && exec sleep 120
 case "$endpoint" in
   user) echo '{"id":1,"username":"moi"}' ;;
+  merge_requests*state=merged*sort=desc) echo '[]' ;;
+  merge_requests*state=merged*) cat "$here/merged.ndjson" ;;
   merge_requests*author_id=1*) cat "$here/mr.json" ;;
   merge_requests*) ;;
   */notes*) cat "$here/notes.ndjson" ;;
+  */approvals) cat "$here/approvals.json" ;;
   *) echo '{"head_pipeline":null}' ;;
 esac
 `
+const MR = {
+  id: 10,
+  iid: 10,
+  project_id: 3,
+  title: 'MARQUEUR-TITRE',
+  web_url: 'https://gitlab.example/g/p/-/merge_requests/10',
+  author: { id: 1, username: 'moi' },
+  references: { full: 'g/p!10' }
+}
 const FAKE_ORCA = `#!/bin/sh
 here=$(dirname "$0")
 case "$1" in
@@ -212,18 +224,9 @@ function simulation() {
   write('orca', FAKE_ORCA, 0o755)
   write('plugin/bin/gitlab-mr-watch', engineWrapper(join(PLUGIN, 'bin/gitlab-mr-watch'), folder), 0o644)
   write('notes.ndjson', '')
-  write(
-    'mr.json',
-    JSON.stringify({
-      id: 10,
-      iid: 10,
-      project_id: 3,
-      title: 'MARQUEUR-TITRE',
-      web_url: 'https://gitlab.example/g/p/-/merge_requests/10',
-      author: { id: 1, username: 'moi' },
-      references: { full: 'g/p!10' }
-    })
-  )
+  write('merged.ndjson', '')
+  write('approvals.json', JSON.stringify({ approved: true, approved_by: [] }))
+  write('mr.json', JSON.stringify(MR))
   const pids = (name) =>
     existsSync(join(folder, name))
       ? readFileSync(join(folder, name), 'utf8').trim().split('\n').map(Number)
@@ -354,6 +357,77 @@ async function checkNewInstallation() {
   }
 }
 
+/** From an open merge request to its merge, with restarts of the worker in between. */
+async function checkApprovalsAndMerges() {
+  const sim = simulation()
+  const data = {
+    settings: { ...defaultSettings(), gitlabHost: 'gitlab.example', botId: 'bot-simule' },
+    storage: {}
+  }
+  const sent = () => {
+    const log = join(sim.folder, 'sent.log')
+    return existsSync(log) ? readFileSync(log, 'utf8') : ''
+  }
+  const subjects = () => sent().match(/(?<=^--subject\n).*/gm) ?? []
+  let worker
+  const restart = async () => {
+    await worker?.stop()
+    worker = await startWorker(sim.root, data)
+    await until('no scan', async () => !(await worker.panel('watch.get')).running)
+  }
+  const scanAfter = async (expected) => {
+    for (const again of [false, true]) {
+      const alerts = again ? 0 : expected
+      assert.match(await worker.command('scan-now'), new RegExp(`, ${alerts} alertes? envoyées?\\.`))
+      await restart()
+    }
+  }
+  try {
+    const approve = (...ids) => {
+      const approvals = ids.map((id) => ({
+        user: { id, username: 'marqueur-relecteur', name: 'MARQUEUR NOM' },
+        approved_at: '2001-09-09T01:40:00.000Z'
+      }))
+      sim.write('approvals.json', JSON.stringify({ approved: true, approved_by: approvals }))
+    }
+    approve(5)
+    await restart()
+    await until('first scan', () => data.storage.lastScan)
+    await scanAfter(0)
+    passed('approvals given before the first scan stay silent')
+
+    approve(5, 6)
+    await scanAfter(1)
+    assert.deepEqual(subjects(), ['GitLab projet 3 MR !10 : 1 nouvelle approbation'])
+    passed('a new approval is handed to the bot once, restarts included')
+
+    sim.write('mr.json', '')
+    const closed = { ...MR, state: 'closed', merged_at: null, updated_at: '2001-09-09T01:46:40.000Z' }
+    sim.write('merged.ndjson', JSON.stringify(closed))
+    await scanAfter(0)
+    passed('a closing without a merge stays silent')
+
+    approve(5, 6, 1)
+    const merged = { ...closed, state: 'merged', merged_at: closed.updated_at, merge_user: MR.author }
+    sim.write('merged.ndjson', JSON.stringify(merged))
+    assert.match(await worker.command('dry-run'), /1 alerte à envoyer/)
+    const { lastDryRun } = await worker.panel('watch.get')
+    assert.deepEqual(lastDryRun.alerts[0].headlines, ['1 nouvelle approbation', 'fusionnée'])
+    await scanAfter(1)
+    assert.equal(subjects().at(-1), 'GitLab projet 3 MR !10 : 1 nouvelle approbation, fusionnée')
+    assert.equal(subjects().length, 2)
+    assert.ok(sent().includes('Comptes qui ont approuvé : 1\n'), sent())
+    assert.doesNotMatch(sent(), /marqueur/i)
+    const calls = readFileSync(join(sim.folder, 'glab.log'), 'utf8').trim().split('\n')
+    const reads = calls.filter((call) => call.startsWith('api --hostname gitlab.example --method GET '))
+    assert.deepEqual(reads, calls)
+    passed('a merge by the author between two scans is handed over once, with its last approval')
+  } finally {
+    await worker?.stop()
+    rmSync(sim.folder, { recursive: true, force: true })
+  }
+}
+
 const OTHER_HOST = 'gitlab.autre.example:8443'
 
 /** What the panel saves, as its requests reach the worker. */
@@ -432,6 +506,7 @@ if (process.versions.electron) {
   } else {
     await checkNewInstallation()
     await checkSimulated()
+    await checkApprovalsAndMerges()
     await checkSettings()
   }
 } else {

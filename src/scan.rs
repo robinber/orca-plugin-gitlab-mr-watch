@@ -11,7 +11,7 @@ use std::thread;
 
 use uuid::Uuid;
 
-use crate::domain::{BotId, Host, OpenMr, UserId};
+use crate::domain::{BotId, Host, MergedMr, MrRef, OpenMr, UserId};
 use crate::gitlab::{GitLab, GitLabError};
 use crate::message;
 use crate::orca::{Bot, Handoff, Orca, OrcaError};
@@ -69,7 +69,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         let mut state = store.load(self.host)?.unwrap_or_default();
 
         let mut errors = Vec::new();
-        let observation = self.read(me.id, &mut errors);
+        let observation = self.read(me.id, &state, &mut errors);
         // A cancelled scan read only part of GitLab, and its caller no longer wants the rest.
         if self.cancel.is_triggered() {
             return Err(ScanError::Cancelled);
@@ -139,7 +139,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
     }
 
     /// Reads all it can; each reading that fails is missing from the result and listed in `errors`.
-    fn read(&self, me: UserId, errors: &mut Vec<String>) -> Observation {
+    fn read(&self, me: UserId, state: &WatchState, errors: &mut Vec<String>) -> Observation {
         let authored = keep(
             self.gitlab.authored_open(me),
             "tes merge requests ouvertes",
@@ -150,8 +150,23 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             "tes demandes de review",
             errors,
         );
+        // After the open ones, so a merge request that merges meanwhile is in one listing at least.
+        let merged = keep(
+            self.read_merged(me, state),
+            "tes merge requests fusionnées",
+            errors,
+        );
+        let merged_to_read = match &merged {
+            Known::Yes(listed) => state.merged_to_read(listed),
+            Known::No => state.merged_to_read(&[]),
+        };
         Observation {
-            authored: authored.map(|listed| self.read_authored(&listed, errors)),
+            authored: authored.map(|listed| {
+                let listed: Vec<MrRef> = listed.into_iter().map(|open| open.mr).collect();
+                self.read_authored(&listed, errors)
+            }),
+            last_readings: self.read_authored(&merged_to_read, errors),
+            merged,
             reviews: reviews.map(|mut listed| {
                 // A review the user asked of themselves is on a merge request already watched.
                 listed.retain(|open| open.author != me);
@@ -160,28 +175,31 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         }
     }
 
-    fn read_authored(&self, listed: &[OpenMr], errors: &mut Vec<String>) -> Vec<AuthoredMr> {
-        let read = in_parallel(listed, |open| {
+    fn read_merged(&self, me: UserId, state: &WatchState) -> Result<Vec<MergedMr>, GitLabError> {
+        match &state.merges {
+            Known::Yes(log) => self.gitlab.merged_updated_from(me, log.listed_from()),
+            Known::No => self.gitlab.merged_updated_last(me),
+        }
+    }
+
+    fn read_authored(&self, mrs: &[MrRef], errors: &mut Vec<String>) -> Vec<AuthoredMr> {
+        let read = in_parallel(mrs, |mr| {
             (
-                self.gitlab.notes(&open.mr),
-                self.gitlab.head_pipeline(&open.mr),
+                self.gitlab.notes(mr),
+                self.gitlab.head_pipeline(mr),
+                self.gitlab.approvals(mr),
             )
         });
-        listed
-            .iter()
+        mrs.iter()
             .zip(read)
-            .map(|(open, (notes, pipeline))| AuthoredMr {
-                notes: keep(
-                    notes,
-                    &format!("commentaires de {}", open.mr.label()),
-                    errors,
-                ),
-                pipeline: keep(
-                    pipeline,
-                    &format!("pipeline de {}", open.mr.label()),
-                    errors,
-                ),
-                mr: open.mr.clone(),
+            .map(|(mr, (notes, pipeline, approvals))| {
+                let label = mr.label();
+                AuthoredMr {
+                    notes: keep(notes, &format!("commentaires de {label}"), errors),
+                    pipeline: keep(pipeline, &format!("pipeline de {label}"), errors),
+                    approvals: keep(approvals, &format!("approbations de {label}"), errors),
+                    mr: mr.clone(),
+                }
             })
             .collect()
     }

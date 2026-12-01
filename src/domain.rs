@@ -8,6 +8,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::timestamp::Timestamp;
+
 macro_rules! numeric_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -264,6 +266,23 @@ impl TryFrom<String> for ProjectPath {
 pub(crate) struct OpenMr {
     pub(crate) mr: MrRef,
     pub(crate) author: UserId,
+}
+
+/// One merged merge request as a listing returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergedMr {
+    pub(crate) mr: MrRef,
+    /// `None` for the moment between the merge and its dating, and for some imports.
+    pub(crate) merged_at: Option<Timestamp>,
+    pub(crate) updated_at: Timestamp,
+}
+
+/// A formal approval in force, whether or not a rule asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Approval {
+    pub(crate) approver: UserId,
+    /// `None` on instances that do not date approvals.
+    pub(crate) at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

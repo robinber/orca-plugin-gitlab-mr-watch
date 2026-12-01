@@ -47,8 +47,8 @@ Dans le panneau GitLab MR Watch :
    `https://`, par exemple `gitlab.example.com`, puis « Enregistrer ». Aucun scan n'est lancé avant.
 2. **Bot destinataire** : choisis-le dans le menu, rempli à l'ouverture. Sans bot utilisable, les
    alertes attendent et le panneau dit pourquoi.
-3. **Intervalle de scan** : 5 minutes par défaut, de 1 à 240. Un scan fait environ deux lectures par
-   MR ; cinq minutes gardent une charge faible.
+3. **Intervalle de scan** : 5 minutes par défaut, de 1 à 240. Un scan fait quelques lectures de liste
+   et environ trois lectures par MR ouverte ; cinq minutes gardent une charge faible.
 
 Dès que l'hôte est enregistré, le premier scan note l'existant sans rien envoyer. Les réglages du
 plugin dans Orca montrent les mêmes valeurs.
@@ -60,9 +60,16 @@ plugin dans Orca montrent les mêmes valeurs.
 
 ## Ce qui est suivi
 
-Les MR ouvertes dont tu es l'auteur (nouveaux commentaires des autres, pipeline de tête en échec) et
-les MR ouvertes qui te demandent une review (nouvelle demande, ou demande répétée après ta review).
-Une MR fermée ou fusionnée entre deux scans n'est plus lue.
+- **Tes MR ouvertes** : nouveaux commentaires des autres, nouvelles approbations, pipeline de tête en
+  échec.
+- **La fusion de tes MR**, quelle que soit la personne qui fusionne, toi compris. Commentaires,
+  approbations et pipeline sont lus une dernière fois et partent dans le même message. Une MR fermée
+  sans fusion ne donne pas d'alerte.
+- **Les MR ouvertes qui te demandent une review** : nouvelle demande, ou demande répétée après ta
+  review.
+
+Une approbation compte dès qu'une personne l'a donnée dans GitLab, que les règles du projet soient
+satisfaites ou non. Le premier scan d'un hôte est silencieux sur tout ce qui existe déjà.
 
 Les nouveautés d'une MR partent dans un seul message : types et nombres de changements, identifiants
 numériques, et lien vérifié pour l'instance configurée. Le bot traite ce message comme une demande
@@ -71,6 +78,25 @@ lui-même avec les commandes `glab` en lecture seule que le message donne. Une l
 échoue est signalé et repris au scan suivant. L'état est dans
 `~/Library/Application Support/gitlab-mr-watch`, par hôte et par compte, lisible par toi seul ;
 déplacer ce dossier refait un premier relevé.
+
+### Ce qu'un scan périodique ne voit pas
+
+- Une approbation donnée puis retirée entre deux scans. Si l'instance ne date pas les approbations,
+  une approbation retirée puis redonnée entre deux scans ne se voit pas non plus.
+- Ce qui arrive à une MR après sa fusion, ou entre le dernier scan et une fermeture sans fusion, sauf
+  si elle rouvre.
+- L'ordre exact des événements entre deux scans : le message les regroupe.
+
+Les fusions, elles, se rattrapent : après un arrêt ou une lecture en échec, toutes celles survenues
+depuis sont signalées. Si la dernière lecture d'une MR fusionnée échoue, la fusion part quand même et
+la lecture est retentée pendant 24 heures.
+
+## Mettre à jour
+
+La version 0.4.0 convertit l'état de la 0.3.0 au format 3 à son premier scan. Les alertes en attente
+sont gardées ; les approbations et fusions antérieures restent silencieuses. La 0.3.0 refuse de lire le
+format 3, sans le modifier : pour y revenir, déplace le dossier d'état, ce qui refait un premier relevé
+et laisse de côté les alertes en attente.
 
 ## Tester
 

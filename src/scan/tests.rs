@@ -1,12 +1,14 @@
 //! Scans against an in-memory GitLab and Orca, with a real state folder.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::domain::{
-    MrId, MrIid, MrLink, MrRef, Note, NoteId, Pipeline, PipelineId, ProjectId, ReviewProgress, User,
+    Approval, MrId, MrIid, MrLink, Note, NoteId, Pipeline, PipelineId, ProjectId, ReviewProgress,
+    User,
 };
 use crate::orca::OrcaError;
+use crate::timestamp::Timestamp;
 
 use super::*;
 
@@ -17,7 +19,12 @@ const BOT_B: &str = "bot-b";
 struct FakeGitLab {
     authored: Vec<(OpenMr, Vec<Note>, Option<Pipeline>)>,
     reviews: Vec<(OpenMr, ReviewProgress)>,
-    /// Requests that fail: `user`, `authored`, `reviews`, `notes 10`, `pipeline 10`, `progress 20`.
+    merged: Vec<MergedMr>,
+    approvals: BTreeMap<u64, Vec<Approval>>,
+    /// What can still be read of merge requests that are not open.
+    past: Vec<(OpenMr, Vec<Note>, Option<Pipeline>)>,
+    /// Requests that fail: `user`, `authored`, `reviews`, `merged`, `notes 10`, `pipeline 10`,
+    /// `approvals 10`, `progress 20`.
     down: BTreeSet<String>,
 }
 
@@ -36,8 +43,30 @@ impl FakeGitLab {
     fn authored_mr(&self, mr: &MrRef) -> &(OpenMr, Vec<Note>, Option<Pipeline>) {
         self.authored
             .iter()
+            .chain(&self.past)
             .find(|(open, ..)| open.mr.id == mr.id)
             .unwrap()
+    }
+
+    /// No longer open, whatever it became.
+    fn close(&mut self, id: u64) {
+        let index = self
+            .authored
+            .iter()
+            .position(|(open, ..)| open.mr.id.0 == id);
+        self.past.push(self.authored.remove(index.unwrap()));
+    }
+
+    fn merge(&mut self, id: u64, minute: u32) {
+        self.close(id);
+        self.merged.push(merged(id, minute));
+    }
+
+    fn approve(&mut self, id: u64, approver: u64, minute: u32) {
+        self.approvals.entry(id).or_default().push(Approval {
+            approver: UserId(approver),
+            at: Some(at(minute)),
+        });
     }
 }
 
@@ -60,6 +89,32 @@ impl GitLab for FakeGitLab {
         assert_eq!(reviewer, me().id);
         self.check("reviews".into())?;
         Ok(self.reviews.iter().map(|(open, _)| open.clone()).collect())
+    }
+
+    fn merged_updated_last(&self, author: UserId) -> Result<Vec<MergedMr>, GitLabError> {
+        assert_eq!(author, me().id);
+        self.check("merged".into())?;
+        let mut listed = self.merged.clone();
+        listed.sort_by_key(|merged| std::cmp::Reverse(merged.updated_at));
+        listed.truncate(2);
+        Ok(listed)
+    }
+
+    fn merged_updated_from(
+        &self,
+        author: UserId,
+        from: Timestamp,
+    ) -> Result<Vec<MergedMr>, GitLabError> {
+        assert_eq!(author, me().id);
+        self.check("merged".into())?;
+        let mut listed = self.merged.clone();
+        listed.retain(|merged| merged.updated_at >= from);
+        Ok(listed)
+    }
+
+    fn approvals(&self, mr: &MrRef) -> Result<Vec<Approval>, GitLabError> {
+        self.check(format!("approvals {}", mr.id))?;
+        Ok(self.approvals.get(&mr.id.0).cloned().unwrap_or_default())
     }
 
     fn notes(&self, mr: &MrRef) -> Result<Vec<Note>, GitLabError> {
@@ -190,6 +245,20 @@ fn open(id: u64, author: u64) -> OpenMr {
     }
 }
 
+fn merged(id: u64, minute: u32) -> MergedMr {
+    MergedMr {
+        mr: open(id, 1).mr,
+        merged_at: Some(at(minute)),
+        updated_at: at(minute),
+    }
+}
+
+fn at(minute: u32) -> Timestamp {
+    format!("2001-09-09T{:02}:{:02}:00Z", minute / 60, minute % 60)
+        .parse()
+        .unwrap()
+}
+
 fn note(id: u64) -> Note {
     Note {
         id: NoteId(id),
@@ -212,12 +281,14 @@ struct Bench {
 }
 
 impl Bench {
-    /// One authored merge request (10), already scanned once.
+    /// One authored merge request (10) and three merged ones (1 to 3), already scanned once.
     fn after_baseline() -> Self {
         let bench = Self {
             dir: tempfile::tempdir().unwrap(),
             gitlab: FakeGitLab {
                 authored: vec![(open(10, 1), vec![note(100)], None)],
+                merged: vec![merged(1, 10), merged(2, 20), merged(3, 30)],
+                past: [1, 2, 3].map(|id| (open(id, 1), Vec::new(), None)).into(),
                 ..FakeGitLab::default()
             },
             cancel: Cancel::default(),
@@ -434,23 +505,255 @@ fn an_attempt_of_unknown_outcome_waits_until_orca_can_tell() {
     );
 }
 
-const FIXTURE: &str = include_str!("../../tests/fixtures/state-v1.json");
+#[test]
+fn approvals_and_merges_go_the_way_of_other_news_once() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.approve(10, 5, 60);
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.pending), (Status::Ok, 0));
+    let subjects = |orca: &FakeOrca| -> Vec<String> {
+        let sent = orca.take_sent();
+        sent.into_iter().map(|mail| mail.subject).collect()
+    };
+    assert_eq!(
+        subjects(&orca),
+        ["GitLab projet 3 MR !10 : 1 nouvelle approbation"]
+    );
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
 
-/// A state version 0.1.0 left: MR 10 and 20 attempted, then one more comment on MR 10.
-fn upgrading() -> Bench {
-    let bench = Bench {
+    bench.gitlab.merge(10, 70);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.alerts[0].reference, "groupe/projet!10");
+    assert_eq!(report.alerts[0].headlines, ["fusionnée"]);
+    assert_eq!(subjects(&orca), ["GitLab projet 3 MR !10 : fusionnée"]);
+    for updated_at in [71, 500] {
+        bench.gitlab.merged[3].updated_at = at(updated_at);
+        bench.gitlab.merged[0].updated_at = at(updated_at);
+        let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+        assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    }
+    assert_eq!(orca.take_sent(), []);
+}
+
+#[test]
+fn an_approval_then_a_merge_between_two_scans_make_one_message() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.approve(10, 5, 60);
+    bench.comment(101);
+    bench.gitlab.merge(10, 70);
+    let orca = available();
+    for mode in [Mode::DryRun, Mode::Live] {
+        let report = bench.scan(&orca, Some(BOT_A), mode);
+        assert_eq!(report.alerts.len(), 1);
+    }
+    let sent = orca.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].subject,
+        "GitLab projet 3 MR !10 : 1 nouveau commentaire, 1 nouvelle approbation, fusionnée"
+    );
+    assert!(sent[0].body.contains("Comptes qui ont approuvé : 5\n"));
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+}
+
+#[test]
+fn a_closing_without_a_merge_is_silent_and_so_is_its_reopening() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.close(10);
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    let closed = bench.gitlab.past.pop().unwrap();
+    bench.gitlab.authored.push(closed);
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+    assert_eq!(orca.attempted_ids().len(), 0);
+}
+
+#[test]
+fn a_merge_waits_for_its_bot_with_the_news_before_it() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.approve(10, 5, 60);
+    bench.scan(&available(), None, Mode::Live);
+    bench.gitlab.merge(10, 70);
+    assert_eq!(bench.scan(&available(), None, Mode::Live).pending, 1);
+    let orca = available();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    let sent = orca.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]
+            .subject
+            .ends_with(" : 1 nouvelle approbation, fusionnée")
+    );
+}
+
+#[test]
+fn what_could_not_be_read_at_a_merge_comes_later_without_the_merge_again() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.approve(10, 5, 60);
+    bench.gitlab.merge(10, 70);
+    bench.gitlab.down = ["merged".to_owned()].into();
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.alerts.len()), (Status::Partial, 0));
+    assert!(report.errors[0].starts_with("tes merge requests fusionnées : "));
+
+    bench.gitlab.down = ["approvals 10".to_owned()].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.status, Status::Partial);
+    assert!(report.errors[0].starts_with("approbations de groupe/projet!10 : "));
+    assert!(orca.take_sent()[0].subject.ends_with(" : fusionnée"));
+
+    // The listing is not needed to try the reading again.
+    bench.gitlab.down = ["merged".to_owned()].into();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert!(
+        orca.take_sent()[0]
+            .subject
+            .ends_with(" : 1 nouvelle approbation")
+    );
+    bench.gitlab.down.clear();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+}
+
+#[test]
+fn a_failed_first_listing_of_merges_makes_the_next_one_the_first() {
+    let mut bench = Bench {
         dir: tempfile::tempdir().unwrap(),
         gitlab: FakeGitLab {
-            authored: vec![(open(10, 1), vec![note(100), note(101)], Some(failed(7)))],
-            reviews: vec![(open(20, 5), ReviewProgress::Awaiting)],
+            merged: vec![merged(1, 10)],
+            down: ["merged".to_owned()].into(),
             ..FakeGitLab::default()
         },
         cancel: Cancel::default(),
     };
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.status, Status::Partial);
+    bench.gitlab.down.clear();
+    for _ in 0..2 {
+        let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+        assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    }
+}
+
+const FIXTURE: &str = include_str!("../../tests/fixtures/state-v1.json");
+
+/// A state version 0.1.0 left: MR 10 and 20 attempted, then one more comment on MR 10.
+fn upgrading() -> Bench {
+    upgrading_from(
+        FIXTURE,
+        FakeGitLab {
+            authored: vec![(open(10, 1), vec![note(100), note(101)], Some(failed(7)))],
+            reviews: vec![(open(20, 5), ReviewProgress::Awaiting)],
+            ..FakeGitLab::default()
+        },
+    )
+}
+
+fn upgrading_from(state: &str, gitlab: FakeGitLab) -> Bench {
+    let bench = Bench {
+        dir: tempfile::tempdir().unwrap(),
+        gitlab,
+        cancel: Cancel::default(),
+    };
     let folder = bench.dir.path().join("gitlab.example/1");
     std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("state.json"), FIXTURE).unwrap();
+    std::fs::write(folder.join("state.json"), state).unwrap();
     bench
+}
+
+const FORMAT_2: &str = include_str!("../../tests/fixtures/state-v2.json");
+
+/// A state version 0.3.0 left: one comment on MR 10 sent without an answer, another one and a
+/// review of MR 20 waiting, and MR 11 gone from the open ones. GitLab has approvals and merges
+/// that version did not read.
+fn upgrading_from_format_2() -> Bench {
+    let mut gitlab = FakeGitLab {
+        authored: vec![(
+            open(10, 1),
+            vec![note(100), note(101), note(102)],
+            Some(Pipeline {
+                status: "success".into(),
+                ..failed(7)
+            }),
+        )],
+        reviews: vec![(open(20, 5), ReviewProgress::Awaiting)],
+        merged: vec![merged(1, 10), merged(2, 20), merged(3, 30), merged(11, 40)],
+        past: [1, 2, 3, 11]
+            .map(|id| (open(id, 1), Vec::new(), None))
+            .into(),
+        ..FakeGitLab::default()
+    };
+    gitlab.approve(10, 5, 45);
+    gitlab.approve(11, 5, 35);
+    upgrading_from(FORMAT_2, gitlab)
+}
+
+#[test]
+fn a_state_of_format_2_keeps_its_alerts_and_brings_no_history() {
+    let mut bench = upgrading_from_format_2();
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert!(!report.baseline);
+    assert_eq!((report.status, report.pending), (Status::Ok, 0));
+    let sent = orca.take_sent();
+    let subjects: Vec<_> = sent.iter().map(|mail| mail.subject.as_str()).collect();
+    assert_eq!(
+        subjects,
+        [
+            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
+            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
+            "GitLab projet 4 MR !20 : demande de review",
+        ]
+    );
+    assert_eq!(
+        sent[0].request_id,
+        fixture_request(10),
+        "sent again as it was"
+    );
+    assert!(sent[1].body.contains("Notes : 102\n"));
+    assert!(bench.saved().starts_with(b"{\"version\":3,"));
+
+    // Activity on what merged before the upgrade does not make it news.
+    for merged in &mut bench.gitlab.merged {
+        merged.updated_at = at(500);
+    }
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+
+    bench.gitlab.approve(10, 6, 510);
+    bench.gitlab.merge(10, 520);
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    let sent = orca.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].subject,
+        "GitLab projet 3 MR !10 : 1 nouvelle approbation, fusionnée"
+    );
+    assert!(sent[0].body.contains("Comptes qui ont approuvé : 6\n"));
+}
+
+#[test]
+fn a_state_of_format_2_waits_for_its_bot_and_survives_a_dry_run() {
+    let bench = upgrading_from_format_2();
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::DryRun);
+    assert_eq!(report.alerts.len(), 3);
+    assert_eq!(bench.saved(), FORMAT_2.as_bytes());
+
+    assert_eq!(bench.scan(&orca, None, Mode::Live).pending, 3);
+    let landed = FakeOrca {
+        landed: [fixture_request(10)].into(),
+        ..available()
+    };
+    bench.scan(&landed, Some(BOT_B), Mode::Live);
+    assert_eq!(
+        landed.take_sent().len(),
+        2,
+        "the one that landed is not repeated"
+    );
 }
 
 fn fixture_request(iid: u64) -> Uuid {

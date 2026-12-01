@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "gitlab-mr-watch",
   "name": "GitLab MR Watch",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Suit tes merge requests GitLab et transmet les nouveautés à un bot Orca.",
   "engines": { "orca": ">=1.4.248" },
   "execution": "trusted-worker",

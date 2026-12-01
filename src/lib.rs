@@ -6,12 +6,14 @@
 mod cli;
 mod domain;
 mod gitlab;
+mod merges;
 mod message;
 mod orca;
 mod process;
 mod report;
 mod scan;
 mod store;
+mod timestamp;
 mod tools;
 mod watch;
 

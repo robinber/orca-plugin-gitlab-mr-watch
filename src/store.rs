@@ -15,7 +15,9 @@ use crate::watch::WatchState;
 
 mod v1;
 
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
+/// Format 3 without approvals and merges, which count as never read.
+const FORMAT_WITHOUT_APPROVALS: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
@@ -107,7 +109,7 @@ impl Store {
         };
         // The version is read first, so a newer layout is not reported as damage.
         let state = match self.parse::<IgnoredAny>(&bytes)?.version {
-            FORMAT_VERSION => self.parse::<WatchState>(&bytes)?.state,
+            FORMAT_VERSION | FORMAT_WITHOUT_APPROVALS => self.parse::<WatchState>(&bytes)?.state,
             v1::FORMAT_VERSION => self.parse::<v1::State>(&bytes)?.state.upgrade(host),
             found => return Err(StoreError::Format { path, found }),
         };
@@ -212,7 +214,7 @@ mod tests {
         state.observe(
             crate::watch::Observation {
                 authored: crate::watch::Known::Yes(Vec::new()),
-                reviews: crate::watch::Known::No,
+                ..crate::watch::Observation::default()
             },
             UserId(7),
             1,
@@ -236,15 +238,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         fs::create_dir_all(&store.folder).unwrap();
-        fs::write(store.path(), "{\"version\":2,\"state\":{").unwrap();
+        fs::write(store.path(), "{\"version\":3,\"state\":{").unwrap();
         assert!(matches!(
             store.load(&host()),
             Err(StoreError::Damaged { .. })
         ));
-        fs::write(store.path(), "{\"version\":3,\"state\":{\"other\":1}}").unwrap();
+        fs::write(store.path(), "{\"version\":4,\"state\":{\"other\":1}}").unwrap();
         assert!(matches!(
             store.load(&host()),
-            Err(StoreError::Format { found: 3, .. })
+            Err(StoreError::Format { found: 4, .. })
         ));
     }
 

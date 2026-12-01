@@ -83,6 +83,7 @@ impl State {
         WatchState {
             authored: self.authored,
             reviews: self.reviews,
+            merges: Known::No,
             outbox: self
                 .outbox
                 .into_iter()
@@ -127,6 +128,7 @@ impl Pending {
                             .collect(),
                     },
                     failed_pipeline: news.failed_pipeline.map(|pipeline| pipeline.id),
+                    ..News::default()
                 },
             },
             attempt: self.attempt.map(|attempt| Handoff {

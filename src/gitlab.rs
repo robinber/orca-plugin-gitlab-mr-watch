@@ -9,10 +9,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::domain::{
-    Host, MrId, MrIid, MrLink, MrRef, Note, NoteId, OpenMr, Pipeline, ProjectId, ReviewProgress,
-    User, UserId,
+    Approval, Host, MergedMr, MrId, MrIid, MrLink, MrRef, Note, NoteId, OpenMr, Pipeline,
+    ProjectId, ReviewProgress, User, UserId,
 };
 use crate::process::{self, RunError, Runner};
+use crate::timestamp::Timestamp;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -21,7 +22,16 @@ pub(crate) trait GitLab: Sync {
     fn current_user(&self) -> Result<User, GitLabError>;
     fn authored_open(&self, author: UserId) -> Result<Vec<OpenMr>, GitLabError>;
     fn review_requested_open(&self, reviewer: UserId) -> Result<Vec<OpenMr>, GitLabError>;
+    /// The hundred updated last, at most, starting with the latest update.
+    fn merged_updated_last(&self, author: UserId) -> Result<Vec<MergedMr>, GitLabError>;
+    /// All those updated at `from` or later.
+    fn merged_updated_from(
+        &self,
+        author: UserId,
+        from: Timestamp,
+    ) -> Result<Vec<MergedMr>, GitLabError>;
     fn notes(&self, mr: &MrRef) -> Result<Vec<Note>, GitLabError>;
+    fn approvals(&self, mr: &MrRef) -> Result<Vec<Approval>, GitLabError>;
     fn head_pipeline(&self, mr: &MrRef) -> Result<Option<Pipeline>, GitLabError>;
     /// `None` when the user is no longer among the reviewers.
     fn review_progress(
@@ -80,8 +90,18 @@ impl GlabClient {
         let listed = self.all::<MrDto>(endpoint)?;
         Ok(listed
             .into_iter()
-            .map(|dto| dto.into_open_mr(&self.host))
+            .map(|dto| OpenMr {
+                author: dto.author.id,
+                mr: dto.into_mr_ref(&self.host),
+            })
             .collect())
+    }
+
+    fn merged(&self, listed: Vec<MergedMrDto>) -> Vec<MergedMr> {
+        listed
+            .into_iter()
+            .filter_map(|dto| dto.into_merged_mr(&self.host))
+            .collect()
     }
 
     /// Reads `endpoint`, trying once more when it fails: a read is safe to repeat, and one reset
@@ -135,12 +155,39 @@ impl GitLab for GlabClient {
         self.open(open_merge_requests("reviewer_id", reviewer))
     }
 
+    fn merged_updated_last(&self, author: UserId) -> Result<Vec<MergedMr>, GitLabError> {
+        self.one(merged_merge_requests(
+            author,
+            "per_page=100&order_by=updated_at&sort=desc",
+        ))
+        .map(|listed| self.merged(listed))
+    }
+
+    fn merged_updated_from(
+        &self,
+        author: UserId,
+        from: Timestamp,
+    ) -> Result<Vec<MergedMr>, GitLabError> {
+        let from = from.to_string().replace(':', "%3A");
+        // Creation never changes, so a merge during the reading can only repeat an element.
+        self.all(merged_merge_requests(
+            author,
+            &format!("updated_after={from}&per_page=100&order_by=created_at&sort=asc"),
+        ))
+        .map(|listed| self.merged(listed))
+    }
+
     fn notes(&self, mr: &MrRef) -> Result<Vec<Note>, GitLabError> {
         let notes = self.all::<NoteDto>(format!(
             "{}/notes?per_page=100&order_by=created_at&sort=asc",
             merge_request(mr)
         ))?;
         Ok(notes.into_iter().map(NoteDto::into_note).collect())
+    }
+
+    fn approvals(&self, mr: &MrRef) -> Result<Vec<Approval>, GitLabError> {
+        self.one::<ApprovalsDto>(format!("{}/approvals", merge_request(mr)))
+            .map(ApprovalsDto::into_approvals)
     }
 
     fn head_pipeline(&self, mr: &MrRef) -> Result<Option<Pipeline>, GitLabError> {
@@ -169,6 +216,10 @@ fn open_merge_requests(filter: &str, user: UserId) -> String {
     format!(
         "merge_requests?scope=all&state=opened&{filter}={user}&per_page=100&order_by=created_at&sort=asc"
     )
+}
+
+fn merged_merge_requests(author: UserId, rest: &str) -> String {
+    format!("merge_requests?scope=all&state=merged&author_id={author}&{rest}")
 }
 
 fn merge_request(mr: &MrRef) -> String {
@@ -208,16 +259,59 @@ struct MrDto {
 }
 
 impl MrDto {
-    fn into_open_mr(self, host: &Host) -> OpenMr {
-        OpenMr {
-            mr: MrRef {
-                id: self.id,
-                iid: self.iid,
-                project_id: self.project_id,
-                link: MrLink::parse(&self.web_url, host, self.iid),
-            },
-            author: self.author.id,
+    fn into_mr_ref(self, host: &Host) -> MrRef {
+        MrRef {
+            id: self.id,
+            iid: self.iid,
+            project_id: self.project_id,
+            link: MrLink::parse(&self.web_url, host, self.iid),
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct MergedMrDto {
+    #[serde(flatten)]
+    mr: MrDto,
+    state: String,
+    merged_at: Option<Timestamp>,
+    updated_at: Timestamp,
+}
+
+impl MergedMrDto {
+    /// `None` unless GitLab says it is merged: a closed one is not.
+    fn into_merged_mr(self, host: &Host) -> Option<MergedMr> {
+        (self.state == "merged").then(|| MergedMr {
+            mr: self.mr.into_mr_ref(host),
+            merged_at: self.merged_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+/// `approved` is not read: it may be true without any approval when no rule applies.
+#[derive(Deserialize)]
+struct ApprovalsDto {
+    approved_by: Vec<ApprovalDto>,
+}
+
+#[derive(Deserialize)]
+struct ApprovalDto {
+    user: Option<UserDto>,
+    approved_at: Option<Timestamp>,
+}
+
+impl ApprovalsDto {
+    fn into_approvals(self) -> Vec<Approval> {
+        self.approved_by
+            .into_iter()
+            .filter_map(|dto| {
+                Some(Approval {
+                    approver: dto.user?.id,
+                    at: dto.approved_at,
+                })
+            })
+            .collect()
     }
 }
 
@@ -273,6 +367,57 @@ mod tests {
     fn a_cut_page_is_an_error_not_a_short_list() {
         let body = format!("{MR}\n{}", &MR[..40]);
         assert!(parse_pages::<MrDto>(body.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn only_a_merge_request_gitlab_says_is_merged_counts_as_one() {
+        let host: Host = "gitlab.example".parse().unwrap();
+        let read = |changes: &str| {
+            let body = format!("{},{changes}}}", MR.strip_suffix('}').unwrap());
+            let dto: MergedMrDto = serde_json::from_str(&body)?;
+            Ok::<_, serde_json::Error>(dto.into_merged_mr(&host))
+        };
+        let merged = read(
+            r#""state":"merged","merged_at":"2001-09-09T03:46:40.000+02:00","updated_at":"2001-09-09T01:46:40Z","closed_at":null"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(merged.mr.id, MrId(9));
+        assert_eq!(merged.merged_at, Some(merged.updated_at));
+        for state in ["closed", "opened", "locked"] {
+            let changes = format!(
+                r#""state":"{state}","merged_at":null,"closed_at":"2001-09-09T01:46:40Z","updated_at":"2001-09-09T01:46:40Z""#
+            );
+            assert_eq!(read(&changes).unwrap(), None, "{state}");
+        }
+        assert!(read(r#""merged_at":null,"updated_at":"2001-09-09T01:46:40Z""#).is_err());
+        assert!(
+            read(r#""state":"merged","merged_at":"hier","updated_at":"2001-09-09T01:46:40Z""#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn approvals_are_those_of_a_person_not_a_satisfied_rule() {
+        let read = |body: &str| {
+            serde_json::from_str::<ApprovalsDto>(body).map(ApprovalsDto::into_approvals)
+        };
+        assert_eq!(read(r#"{"approved":true,"approved_by":[]}"#).unwrap(), []);
+        let approvals = read(
+            r#"{"approved":false,"approved_by":[
+                {"user":{"id":5,"username":"u"},"approved_at":"2001-09-09T01:46:40.000Z"},
+                {"user":{"id":6}},{"user":null}]}"#,
+        )
+        .unwrap();
+        let seen: Vec<_> = approvals
+            .iter()
+            .map(|one| (one.approver.0, one.at.map(|at| at.to_string())))
+            .collect();
+        assert_eq!(
+            seen,
+            [(5, Some("2001-09-09T01:46:40.000Z".to_owned())), (6, None)]
+        );
+        assert!(read(r#"{"approved":true}"#).is_err());
     }
 
     #[test]
