@@ -1346,8 +1346,10 @@ fn blocking_discussions_are_news_when_they_appear_and_again_when_they_come_back(
 
 #[test]
 fn a_state_without_blocking_discussions_reads_them_silently_first() {
-    let bench = Bench::after_baseline();
-    // Format 4 before blocking discussions were read.
+    let mut bench = Bench::after_baseline();
+    bench.comment(101);
+    assert_eq!(bench.scan(&available(), None, Mode::Live).pending, 1);
+    // Format 4 before blocking discussions were read, with an alert that waits for a bot.
     let mut saved: serde_json::Value = serde_json::from_slice(&bench.saved()).unwrap();
     let watched = saved["state"]["watched"].as_object_mut().unwrap();
     for entry in watched.values_mut() {
@@ -1355,12 +1357,22 @@ fn a_state_without_blocking_discussions_reads_them_silently_first() {
         assert!(entry.remove("blocking_discussions").is_some());
         assert!(entry.remove("present").is_some());
     }
-    let mut gitlab = std::mem::take(&mut Bench::after_baseline().gitlab);
+    let news = saved["state"]["outbox"][0]["alert"]["news"]
+        .as_object_mut()
+        .unwrap();
+    assert!(news.remove("blocking_discussions").is_some());
+    let mut gitlab = std::mem::take(&mut bench.gitlab);
     gitlab.blocking = [10].into();
     let bench = upgrading_from(&saved.to_string(), gitlab);
     let orca = available();
     let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
-    assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    assert_eq!((report.status, report.pending), (Status::Ok, 0));
+    let sent: Vec<String> = orca
+        .take_sent()
+        .into_iter()
+        .map(|mail| mail.subject)
+        .collect();
+    assert_eq!(sent, ["GitLab projet 3 MR !10 : 1 nouveau commentaire"]);
     assert_eq!(
         report.attention[0].problems,
         ["discussions à résoudre avant la fusion"]
