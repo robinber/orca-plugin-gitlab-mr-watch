@@ -1,6 +1,7 @@
-// What the person follows on one host: projects, and merge requests pinned one by one. The engine
-// checks the same rules again (src/scope.rs, and `ProjectPath`, `Pin` and `Label` in
-// src/domain.rs), so a scope it would refuse is refused here first, with a reason to show.
+// What the person follows on one host: projects, merge requests pinned one by one, and whether
+// archived projects are left out. The engine checks the same rules again (src/scope.rs, and
+// `ProjectPath`, `Pin` and `Label` in src/domain.rs), so a scope it would refuse is refused here
+// first, with a reason to show.
 import { type Checked, normalizeHost } from './settings'
 
 export const MAX_PROJECTS = 50
@@ -18,12 +19,20 @@ export type FollowedProject = {
   label?: string
 }
 
-export type Scope = { projects: FollowedProject[]; pins: string[] }
+export type Scope = {
+  projects: FollowedProject[]
+  pins: string[]
+  /** Leaves out the merge requests of archived projects. Missing from the scopes saved before
+   *  0.6.0, which leave them out too. */
+  excludeArchived: boolean
+}
 
-export const EMPTY_SCOPE: Scope = { projects: [], pins: [] }
+/** What the engine follows without a scope: the user's own merge requests and review requests
+ *  wherever they are, archived projects left out. */
+export const DEFAULT_SCOPE: Scope = { projects: [], pins: [], excludeArchived: true }
 
-export function isEmptyScope(scope: Scope): boolean {
-  return scope.projects.length === 0 && scope.pins.length === 0
+export function isDefaultScope(scope: Scope): boolean {
+  return scope.projects.length === 0 && scope.pins.length === 0 && scope.excludeArchived
 }
 
 const PROJECT_HELP = 'Indique un dépôt comme groupe/projet, ou colle son lien GitLab.'
@@ -128,13 +137,23 @@ export function removePin(scope: Scope, pin: string): Scope {
   return { ...scope, pins: scope.pins.filter((known) => known !== pin) }
 }
 
+/** Projects and pins stay saved either way. */
+export function excludeArchived(scope: Scope, excluded: boolean): Scope {
+  return { ...scope, excludeArchived: excluded }
+}
+
 /** A whole scope from the panel or from storage, rebuilt from the fields it may hold. */
 export function checkScope(value: unknown): Checked<Scope> {
   const refused = (error: string): Checked<Scope> => ({ value: null, error })
   if (!isRecord(value) || !Array.isArray(value['projects']) || !Array.isArray(value['pins'])) {
     return refused('Périmètre illisible.')
   }
-  let scope: Scope = EMPTY_SCOPE
+  // Saved before 0.6.0 without it: archived projects are left out all the same.
+  const excluded = 'excludeArchived' in value ? value['excludeArchived'] : true
+  if (typeof excluded !== 'boolean') {
+    return refused('Périmètre illisible.')
+  }
+  let scope: Scope = excludeArchived(DEFAULT_SCOPE, excluded)
   for (const project of value['projects'] as unknown[]) {
     if (
       !isRecord(project) ||
@@ -181,5 +200,8 @@ export function describeScope(scope: Scope): string {
     scope.projects.length === 0
       ? "Tes merge requests et les reviews qu'on te demande sont suivies dans tous les dépôts."
       : "Tes merge requests et les reviews qu'on te demande ne sont suivies que dans les dépôts ci-dessous ; « Toutes les MR » y ajoute celles des autres."
-  return `${personal} Les merge requests épinglées s'y ajoutent, où qu'elles soient.`
+  const archived = scope.excludeArchived
+    ? 'Les MR des dépôts archivés ne sont ni affichées ni signalées.'
+    : 'Les MR des dépôts archivés sont suivies comme les autres.'
+  return `${personal} Les merge requests épinglées s'y ajoutent, où qu'elles soient. ${archived}`
 }

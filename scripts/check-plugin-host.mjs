@@ -178,8 +178,16 @@ echo $$ >> "$here/glab.pids"
 echo "$*" >> "$here/glab.log"
 [ -f "$here/hang" ] && exec sleep 120
 [ -f "$here/down" ] && { echo 'HTTP 500' >&2; exit 1; }
+# A listing across projects without archived ones leaves out g/p (3) once it is archived.
+case "$endpoint" in
+  merge_requests*non_archived=true*sort=desc) [ -f "$here/archived-3" ] && { echo '[]'; exit 0; } ;;
+  merge_requests*non_archived=true*) [ -f "$here/archived-3" ] && exit 0 ;;
+esac
 case "$endpoint" in
   user) echo '{"id":1,"username":"moi"}' ;;
+  projects/3|projects/7|projects/9)
+    archived=false; [ -f "$here/archived-\${endpoint#projects/}" ] && archived=true
+    printf '{"id":%s,"name":"MARQUEUR","archived":%s}\n' "\${endpoint#projects/}" "$archived" ;;
   merge_requests*state=merged*sort=desc) echo '[]' ;;
   merge_requests*state=merged*) cat "$here/merged.ndjson" ;;
   merge_requests*author_id=1*) cat "$here/mr.json" ;;
@@ -540,7 +548,8 @@ async function checkScope() {
   const read = (name) => readFileSync(join(sim.folder, name), 'utf8')
   const scope = {
     projects: [{ path: 'g/sub/p', everyone: true, label: 'type::bug' }],
-    pins: ['autre/depot!40']
+    pins: ['autre/depot!40'],
+    excludeArchived: true
   }
   let worker
   try {
@@ -639,11 +648,101 @@ async function checkScope() {
     await worker.stop()
     worker = await startWorker(sim.root, data)
     assert.deepEqual((await worker.panel('watch.get')).scope, scope)
-    await worker.panel('scope.save', { host: 'gitlab.example', scope: { projects: [], pins: [] } })
+    const empty = { projects: [], pins: [], excludeArchived: true }
+    await worker.panel('scope.save', { host: 'gitlab.example', scope: empty })
     sim.write('glab.log', '')
     assert.match(await worker.command('scan-now'), /1 MR, 0 à relire, 0 alerte envoyée\./)
     assert.doesNotMatch(read('glab.log'), /projects\/7\/|autre%2Fdepot/)
     passed('the scope survives a restart, and emptying it stops reading what it named')
+  } finally {
+    await worker?.stop()
+    rmSync(sim.folder, { recursive: true, force: true })
+  }
+}
+
+/** Archived projects left out by default, then included again, from the panel to the engine. */
+async function checkArchived() {
+  const sim = simulation()
+  const data = {
+    settings: { ...defaultSettings(), gitlabHost: 'gitlab.example', botId: '' },
+    storage: {}
+  }
+  const read = (name) => (existsSync(join(sim.folder, name)) ? readFileSync(join(sim.folder, name), 'utf8') : '')
+  const listings = () => read('glab.log').split('\n').filter((call) => / merge_requests\?scope=all/.test(call))
+  const asked = () => read('glab.log').split('\n').filter((call) => /GET projects\/[0-9]+$/.test(call))
+  const note = (id) => JSON.stringify({ id, system: false, body: 'MARQUEUR', author: { id: 2, username: 'a' } })
+  const save = (scope) => worker.panel('scope.save', { host: 'gitlab.example', scope })
+  const pinned = { projects: [], pins: ['autre/depot!40'], excludeArchived: true }
+  let worker
+  try {
+    worker = await startWorker(sim.root, data)
+    await until('first scan', () => worker.views.find((each) => each.lastScan && !each.running))
+    assert.equal(listings().length, 3)
+    assert.ok(listings().every((call) => call.includes('&non_archived=true&')), listings().join('\n'))
+    assert.deepEqual(asked(), [], 'nothing to ask without a pin, project or alert')
+    passed('without any setting, the listings across projects leave out archived ones')
+
+    await save(pinned)
+    assert.match(await worker.command('scan-now'), /1 autre suivie/)
+    sim.write('notes.ndjson', note(100))
+    assert.match(await worker.command('scan-now'), /2 en attente/)
+    assert.equal(asked().length, 2, 'once per scan for the pin, alerts waiting included')
+
+    sim.write('archived-9', '')
+    sim.write('glab.log', '')
+    worker.changeSetting('botId', 'bot-simule')
+    await until('the bot', () => worker.views.at(-1).botId === 'bot-simule')
+    assert.match(await worker.command('dry-run'), /1 MR, 0 à relire, 1 alerte à envoyer\./)
+    const { lastDryRun } = await worker.panel('watch.get')
+    assert.deepEqual(lastDryRun.alerts.map((alert) => alert.reference), ['g/p!10'])
+    assert.match(await worker.command('scan-now'), /1 MR, 0 à relire, 1 alerte envoyée\./)
+    const { lastScan } = await worker.panel('watch.get')
+    assert.deepEqual([lastScan.attention, lastScan.attentionTotal, lastScan.pending], [[], 0, 0])
+    assert.match(read('sent.log'), /MR !10 /)
+    assert.doesNotMatch(read('sent.log'), /MR !40|marqueur/i)
+    assert.deepEqual(asked(), [
+      'api --hostname gitlab.example --method GET projects/9',
+      'api --hostname gitlab.example --method GET projects/9'
+    ])
+    assert.ok(!read('glab.log').includes('projects/9/merge_requests/40/'), 'nothing of it read')
+    passed('an archived pin is hidden, its waiting alert dropped, and the dry run agrees')
+
+    await worker.stop()
+    worker = await startWorker(sim.root, data)
+    assert.deepEqual((await worker.panel('watch.get')).scope, pinned)
+    const included = { ...pinned, excludeArchived: false }
+    const saved = await save(included)
+    assert.deepEqual([saved.scope, data.storage.scopes], [included, { 'gitlab.example': included }])
+    sim.write('glab.log', '')
+    sim.write('sent.log', '')
+    assert.match(await worker.command('scan-now'), /1 autre suivie, 0 alerte envoyée\./)
+    assert.ok(listings().every((call) => call.includes('&non_archived=false&')), listings().join('\n'))
+    assert.deepEqual(asked(), [])
+    const { lastScan: back } = await worker.panel('watch.get')
+    assert.deepEqual(back.attention.map((item) => item.reference), ['autre/depot!40'])
+    sim.write('notes.ndjson', [note(100), note(101)].join('\n'))
+    assert.match(await worker.command('scan-now'), /2 alertes envoyées/)
+    passed('including archived projects again shows the pin silently, then follows it')
+
+    await worker.stop()
+    worker = await startWorker(sim.root, data)
+    assert.equal((await worker.panel('watch.get')).scope.excludeArchived, false)
+    const other = await worker.panel('settings.save', { host: OTHER_HOST })
+    assert.equal(other.scope.excludeArchived, true, 'another host keeps its own choice')
+    await worker.panel('settings.save', { host: 'gitlab.example' })
+    const alone = { projects: [], pins: [], excludeArchived: false }
+    await save(alone)
+    assert.deepEqual(data.storage.scopes, { 'gitlab.example': alone }, 'kept without anything else')
+    sim.write('glab.log', '')
+    sim.write('archived-3', '')
+    assert.match(await worker.command('scan-now'), /1 MR, 0 à relire/)
+    assert.ok(listings().every((call) => call.includes('&non_archived=false&')), listings().join('\n'))
+    await save({ ...alone, excludeArchived: true })
+    assert.deepEqual(data.storage.scopes, {}, 'the default leaves no entry')
+    sim.write('glab.log', '')
+    assert.match(await worker.command('scan-now'), /0 MR, 0 à relire, 0 alerte envoyée\./)
+    assert.equal(asked().length, 1, 'asked once, though its merge request and alerts are gone')
+    passed('the choice survives restarts, is kept per host even alone, and the default leaves no entry')
   } finally {
     await worker?.stop()
     rmSync(sim.folder, { recursive: true, force: true })
@@ -661,6 +760,7 @@ if (process.versions.electron) {
     await checkApprovalsAndMerges()
     await checkSettings()
     await checkScope()
+    await checkArchived()
   }
 } else {
   // Orca's IPC serialization needs the same runtime on both ends.

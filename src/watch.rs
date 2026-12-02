@@ -6,18 +6,23 @@
 //! A merge request is watched once, whatever brings it: being the user's own, asking their review
 //! in a project they named, a project followed for everyone, or a pin. When no target brings it any more, it is forgotten, so naming that
 //! target again starts with a silent baseline instead of the history of the time in between.
+//!
+//! While archived projects are excluded, what their merge requests bring is hidden instead:
+//! kept but neither read, shown nor told. Seen again, once the project is active or archived
+//! ones are included, such a merge request starts with a silent baseline too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::archiving::Archiving;
 use crate::domain::{
     Approval, MergedMr, MrDetail, MrId, MrRef, MrState, Note, NoteId, OpenMr, Pin, PinnedMr,
     Pipeline, PipelineId, ProjectId, ProjectPath, ReviewProgress, Reviewer, UserId,
 };
 use crate::merges::MergeLog;
 use crate::orca::Handoff;
-use crate::scope::{Coverage, Reach};
+use crate::scope::{Archived, Coverage, Reach};
 use crate::timestamp::Timestamp;
 
 /// Comments, and approvals, named per merge request; the rest is counted.
@@ -88,12 +93,21 @@ pub(crate) struct Targets {
     /// Where review requests counted at the last listing of them, so those of a newly named
     /// target are history.
     reviewed: Reached,
+    /// Whether the last listing of the user's merge requests left out those of archived
+    /// projects: once one keeps them, those it shows for the first time are not new. Absent
+    /// before archived projects could be left out.
+    #[serde(default)]
+    authored_without_archived: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Reached {
     reach: Reach,
     pins: BTreeSet<MrId>,
+    /// Whether archived projects were left out: once they are not, what they hold is history.
+    /// Absent before they could be.
+    #[serde(default)]
+    without_archived: bool,
 }
 
 impl Reached {
@@ -149,6 +163,10 @@ pub(crate) struct WatchedMr {
     /// from the first states of format 4, hence not shown until a listing holds it again.
     #[serde(default)]
     present: bool,
+    /// Hidden since a scan found its project archived while those are excluded. Absent before
+    /// they could be.
+    #[serde(default)]
+    archived: bool,
     /// Last scan a listing or a pin held it.
     last_seen_ms: u64,
 }
@@ -161,6 +179,9 @@ pub(crate) struct ReviewState {
     /// Absent from format 3.
     #[serde(default)]
     mr: Option<MrRef>,
+    /// Hidden, as in [`WatchedMr`].
+    #[serde(default)]
+    archived: bool,
     last_seen_ms: u64,
 }
 
@@ -177,6 +198,9 @@ pub(crate) struct Observation {
     /// The open merge requests of each project followed for everyone.
     pub(crate) projects: BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
     pub(crate) pins: BTreeMap<Pin, Known<PinnedMr>>,
+    /// Which projects are archived, as far as the listings and the questions of
+    /// [`WatchState::archiving_to_ask`] tell.
+    pub(crate) archiving: Archiving,
     /// What [`WatchState::plan`] named, read.
     pub(crate) readings: Vec<Reading>,
 }
@@ -331,6 +355,8 @@ pub(crate) struct Gaps {
     pins: BTreeSet<MrId>,
     /// Merge requests whose reading failed in part.
     readings: BTreeSet<MrId>,
+    /// Projects whose archiving could not be asked.
+    unsure: BTreeSet<ProjectId>,
 }
 
 impl Gaps {
@@ -342,6 +368,16 @@ impl Gaps {
             Source::Project(project) => self.projects.contains(&project),
             Source::Pin => self.pins.contains(&id),
         }
+    }
+
+    /// Whether the scan could not tell where `entry` stands: a listing that brings it failed, or
+    /// whether its project is archived could not be asked.
+    fn hides_entry(&self, id: MrId, entry: &WatchedMr) -> bool {
+        entry.sources.iter().any(|source| self.hides(*source, id))
+            || entry
+                .mr
+                .as_ref()
+                .is_some_and(|mr| self.unsure.contains(&mr.project_id))
     }
 }
 
@@ -407,6 +443,16 @@ impl WatchState {
         }
     }
 
+    /// The merge requests of the alerts waiting whose project `archiving` could not tell about.
+    pub(crate) fn unsure_alerts(&self, archiving: &Archiving) -> BTreeSet<MrId> {
+        self.outbox
+            .iter()
+            .map(|pending| &pending.alert.mr)
+            .filter(|mr| archiving.is_unsure(mr.project_id))
+            .map(|mr| mr.id)
+            .collect()
+    }
+
     /// The merge requests to read a last time, given the merged ones just listed.
     pub(crate) fn merged_to_read(&self, merged: &[MergedMr]) -> Vec<MrRef> {
         match &self.merges {
@@ -442,8 +488,13 @@ impl WatchState {
             pins: observation
                 .pins
                 .iter()
-                .filter(|(_, read)| !read.is_known())
-                .filter_map(|(pin, _)| self.targets.pins.get(pin).copied())
+                .filter_map(|(pin, read)| match read {
+                    Known::No => self.targets.pins.get(pin).copied(),
+                    Known::Yes(pinned) => observation
+                        .archiving
+                        .is_unsure(pinned.mr.project_id)
+                        .then_some(pinned.mr.id),
+                })
                 .collect(),
             readings: observation
                 .readings
@@ -453,7 +504,64 @@ impl WatchState {
                 })
                 .map(|reading| reading.mr.id)
                 .collect(),
+            unsure: self
+                .watched
+                .values()
+                .filter_map(|entry| entry.mr.as_ref().map(|mr| mr.project_id))
+                .filter(|project| observation.archiving.is_unsure(*project))
+                .collect(),
         }
+    }
+
+    /// The projects whose archiving a scan must ask, once each, before it reads further: those
+    /// of the projects followed for everyone and of the pins, of the merge requests gone from a
+    /// listing of the user's since the last scan, and of the last readings and alerts waiting.
+    /// None while archived projects are included, nor any a listing across projects just held.
+    pub(crate) fn archiving_to_ask(
+        &self,
+        coverage: &Coverage,
+        observation: &Observation,
+    ) -> BTreeSet<ProjectId> {
+        if coverage.archived == Archived::Included {
+            return BTreeSet::new();
+        }
+        let listed = |listing: &Known<Vec<OpenMr>>| match listing {
+            Known::Yes(listed) => Some(listed.iter().map(|open| open.mr.clone()).collect()),
+            Known::No => None,
+        };
+        let authored: Option<Vec<MrRef>> = listed(&observation.authored);
+        let reviews: Option<Vec<MrRef>> = listed(&observation.reviews);
+        let holds = |listing: &[MrRef], id: &MrId| listing.iter().any(|mr| mr.id == *id);
+        let mut asked: BTreeSet<ProjectId> = coverage.everyone.keys().copied().collect();
+        asked.extend(observation.pins.values().filter_map(|read| match read {
+            Known::Yes(pinned) => Some(pinned.mr.project_id),
+            Known::No => None,
+        }));
+        if let Some(authored) = &authored {
+            let gone = self.watched.iter().filter(|(id, entry)| {
+                entry.present && entry.sources.contains(&Source::Mine) && !holds(authored, id)
+            });
+            asked.extend(
+                gone.filter_map(|(_, entry)| entry.mr.as_ref().map(|mr| mr.project_id))
+                    .filter(|project| coverage.personal.covers(*project)),
+            );
+        }
+        if let (Some(reviews), Known::Yes(known)) = (&reviews, &self.reviews) {
+            let gone = known
+                .iter()
+                .filter(|(id, entry)| entry.requested && !entry.archived && !holds(reviews, id));
+            asked.extend(gone.filter_map(|(_, entry)| entry.mr.as_ref().map(|mr| mr.project_id)));
+        }
+        asked.extend(self.merged_to_read(&[]).iter().map(|mr| mr.project_id));
+        asked.extend(
+            self.outbox
+                .iter()
+                .map(|pending| pending.alert.mr.project_id),
+        );
+        for mr in authored.iter().chain(&reviews).flatten() {
+            asked.remove(&mr.project_id);
+        }
+        asked
     }
 
     /// Whether `observation` reads anything for the first time, hence silently: the user's own
@@ -462,10 +570,13 @@ impl WatchState {
         let new_project = observation.projects.iter().any(|(project, listed)| {
             listed.is_known() && !self.targets.projects.contains_key(project)
         });
-        let new_pin = observation
-            .pins
-            .iter()
-            .any(|(pin, read)| read.is_known() && !self.targets.pins.contains_key(pin));
+        let new_pin = observation.pins.iter().any(|(pin, read)| match read {
+            Known::Yes(pinned) => {
+                !self.targets.pins.contains_key(pin)
+                    && !observation.archiving.holds_back(pinned.mr.project_id)
+            }
+            Known::No => false,
+        });
         !(self.authored.is_known() && self.reviews.is_known()) || new_project || new_pin
     }
 
@@ -501,7 +612,8 @@ impl WatchState {
         let in_pins = observation.pins.values().filter_map(|read| match read {
             Known::Yes(pinned)
                 if pinned.detail.state == Some(MrState::Opened)
-                    && pinned.detail.author != Some(me) =>
+                    && pinned.detail.author != Some(me)
+                    && !observation.archiving.holds_back(pinned.mr.project_id) =>
             {
                 Some(pinned.mr.id)
             }
@@ -548,8 +660,9 @@ impl WatchState {
             Known::Yes(listed) => self.merged_to_read(listed),
             Known::No => self.merged_to_read(&[]),
         };
+        let archiving = &observation.archiving;
         for mr in merged {
-            if coverage.personal.covers(mr.project_id) {
+            if coverage.personal.covers(mr.project_id) && !archiving.holds_back(mr.project_id) {
                 add(&mr, Some(me), None, true);
             }
         }
@@ -582,7 +695,7 @@ impl WatchState {
                     }
                     _ => false,
                 };
-                if !is_settled {
+                if !is_settled && !archiving.holds_back(pinned.mr.project_id) {
                     add(&pinned.mr, pinned.detail.author, Some(&pinned.detail), true);
                 }
             }
@@ -627,6 +740,7 @@ impl WatchState {
             reviews,
             merged,
             projects,
+            archiving,
             readings,
             ..
         } = observation;
@@ -669,11 +783,17 @@ impl WatchState {
         }
         if let Known::Yes(log) = &mut self.merges {
             log.give_up_late_readings(now_ms);
+            log.abandon(|project| archiving.hides(project));
         }
         self.see_departures(&projects, &concluded, now_ms);
         if let Known::Yes(listed) = reviews {
+            let reached = Reached {
+                reach: coverage.personal.clone(),
+                pins: pinned,
+                without_archived: archiving.is_excluded(),
+            };
             for (mr, found) in
-                self.observe_reviews(listed, &reviewers, coverage, &pinned, me, now_ms)
+                self.observe_reviews(listed, &reviewers, &reached, &archiving, me, now_ms)
             {
                 news.add(mr, found, true);
             }
@@ -682,6 +802,9 @@ impl WatchState {
         self.watched.retain(|_, entry| {
             !entry.sources.is_empty() && is_retained(entry.last_seen_ms, now_ms)
         });
+        // Not told after all: once shown again, its merge request starts silently.
+        self.outbox
+            .retain(|pending| !archiving.hides(pending.alert.mr.project_id));
         news.0.into_values().collect()
     }
 
@@ -697,6 +820,7 @@ impl WatchState {
         now_ms: u64,
     ) {
         let pins = &observation.pins;
+        let archiving = &observation.archiving;
         self.targets
             .projects
             .retain(|project, _| coverage.everyone.contains_key(project));
@@ -712,19 +836,29 @@ impl WatchState {
         let closed_pins: Vec<MrId> = pins
             .values()
             .filter_map(|read| match read {
-                Known::Yes(pinned) if pinned.detail.state == Some(MrState::Closed) => {
+                Known::Yes(pinned)
+                    if pinned.detail.state == Some(MrState::Closed)
+                        && !archiving.holds_back(pinned.mr.project_id) =>
+                {
                     Some(pinned.mr.id)
                 }
                 _ => None,
             })
             .collect();
         let brought = self.bring(observation, coverage, me);
-        self.forget_unbrought(coverage, pinned, gaps, &brought);
+        for entry in self.watched.values_mut() {
+            if entry
+                .mr
+                .as_ref()
+                .is_some_and(|mr| archiving.hides(mr.project_id))
+            {
+                entry.archived = true;
+            }
+        }
+        self.forget_unbrought(coverage, pinned, gaps, &brought, archiving);
         for (id, entry) in &mut self.watched {
             // Gone from every listing able to tell, it no longer needs the user.
-            if !brought.contains_key(id)
-                && !entry.sources.iter().any(|source| gaps.hides(*source, *id))
-            {
+            if !brought.contains_key(id) && !gaps.hides_entry(*id, entry) {
                 entry.present = false;
             }
         }
@@ -761,6 +895,9 @@ impl WatchState {
         me: UserId,
     ) -> BTreeMap<MrId, Brought> {
         let authored_before = &self.authored.clone();
+        let archiving = &observation.archiving;
+        // What a listing keeping archived projects shows after one that left them out is not new.
+        let is_revealed = self.targets.authored_without_archived && !archiving.is_excluded();
         let mut brought: BTreeMap<MrId, Brought> = BTreeMap::new();
         let mut bring = |mr: &MrRef, source: Source, is_new: bool| {
             let found = brought.entry(mr.id).or_insert_with(|| Brought {
@@ -782,12 +919,13 @@ impl WatchState {
                 Known::No => None,
             };
             self.authored = Known::Yes(before.max(newest));
+            self.targets.authored_without_archived = archiving.is_excluded();
             for open in listed {
                 if coverage.personal.covers(open.mr.project_id) {
                     bring(
                         &open.mr,
                         Source::Mine,
-                        is_above(authored_before, open.mr.id),
+                        is_above(authored_before, open.mr.id) && !is_revealed,
                     );
                 }
             }
@@ -818,7 +956,9 @@ impl WatchState {
                 .insert(*project, before.flatten().max(newest));
         }
         for read in observation.pins.values() {
-            if let Known::Yes(pinned) = read {
+            if let Known::Yes(pinned) = read
+                && !archiving.holds_back(pinned.mr.project_id)
+            {
                 bring(&pinned.mr, Source::Pin, false);
             }
         }
@@ -832,12 +972,16 @@ impl WatchState {
         pinned: &BTreeSet<MrId>,
         gaps: &Gaps,
         brought: &BTreeMap<MrId, Brought>,
+        archiving: &Archiving,
     ) {
         for (id, entry) in &mut self.watched {
             if let Some(found) = brought.get(id) {
                 entry.mr = Some(found.mr.clone());
             }
             let project = entry.mr.as_ref().map(|mr| mr.project_id);
+            // A listing without archived projects cannot tell a withdrawal from a hidden one.
+            let is_hidden = project.is_some_and(|project| archiving.holds_back(project))
+                || (entry.archived && !project.is_some_and(|project| archiving.shows(project)));
             entry.sources.retain(|source| match source {
                 // Format 3 kept no project: such a merge request stays while the user is followed
                 // everywhere, and comes back with one when it is listed.
@@ -846,6 +990,7 @@ impl WatchState {
                 }),
                 Source::Review => {
                     let is_asked = gaps.reviews
+                        || is_hidden
                         || brought
                             .get(id)
                             .is_some_and(|found| found.sources.contains(&Source::Review));
@@ -896,6 +1041,9 @@ impl WatchState {
             entry.sources = only_mine();
             entry
         });
+        if entry.archived {
+            entry.start_over();
+        }
         entry.mr = Some(reading.mr.clone());
         let opened = entry.sources.contains(&Source::Mine) || author == Some(me);
         let own = opened || entry.sources.contains(&Source::Review);
@@ -961,20 +1109,18 @@ impl WatchState {
         }
     }
 
+    /// Compares the review requests `listed` with those known, within `reached`.
     fn observe_reviews(
         &mut self,
         listed: Vec<OpenMr>,
         readings: &BTreeMap<MrId, Known<Vec<Reviewer>>>,
-        coverage: &Coverage,
-        pinned: &BTreeSet<MrId>,
+        reached: &Reached,
+        archiving: &Archiving,
         me: UserId,
         now_ms: u64,
     ) -> Vec<(MrRef, News)> {
-        let reached = Reached {
-            reach: coverage.personal.clone(),
-            pins: pinned.clone(),
-        };
         let reached_before = std::mem::replace(&mut self.targets.reviewed, reached.clone());
+        let is_revealed = reached_before.without_archived && !reached.without_archived;
         let (mut known, is_baseline) = match std::mem::take(&mut self.reviews) {
             Known::Yes(known) => (known, false),
             Known::No => (BTreeMap::new(), true),
@@ -986,7 +1132,19 @@ impl WatchState {
             .collect();
         known.retain(|_, entry| entry.mr.as_ref().is_none_or(|mr| reached.holds(mr)));
         for (id, entry) in &mut known {
-            entry.requested &= listed.contains_key(id);
+            let project = entry.mr.as_ref().map(|mr| mr.project_id);
+            let is_listed = listed.contains_key(id);
+            if project.is_some_and(|project| archiving.hides(project)) {
+                entry.archived = true;
+            } else if is_listed
+                || project.is_some_and(|project| archiving.is_unsure(project))
+                || (entry.archived && !project.is_some_and(|project| archiving.shows(project)))
+            {
+                // Listed, or not known to be gone: left as it stands.
+            } else {
+                entry.requested = false;
+                entry.archived = false;
+            }
         }
         let mut found = Vec::new();
         for (id, open) in listed {
@@ -997,14 +1155,18 @@ impl WatchState {
                     .map_or(Known::No, |reviewer| Known::Yes(reviewer.progress)),
                 Some(Known::No) | None => Known::No,
             };
-            // What a newly named target holds is history.
-            let is_history = is_baseline || !reached_before.holds(&open.mr);
+            // What a newly named target holds is history, like what archiving hid.
+            let was_hidden = known.get(&id).is_some_and(|entry| entry.archived);
+            let is_history =
+                is_baseline || is_revealed || was_hidden || !reached_before.holds(&open.mr);
             let entry = known.entry(id).or_insert_with(|| ReviewState {
                 requested: is_history,
                 progress: Known::No,
                 mr: None,
+                archived: false,
                 last_seen_ms: now_ms,
             });
+            entry.archived = false;
             let submitted_before = entry.progress == Known::Yes(ReviewProgress::Submitted);
             let asked_again = submitted_before && progress == Known::Yes(ReviewProgress::Awaiting);
             let is_news = !is_history && (!entry.requested || asked_again);
@@ -1058,11 +1220,12 @@ impl WatchState {
             let reached = Reached {
                 reach: coverage.personal.clone(),
                 pins: self.pinned(coverage, &Observation::default()),
+                without_archived: coverage.archived == Archived::Excluded,
             };
             for entry in reviews.values() {
                 let is_awaited =
                     entry.requested && entry.progress != Known::Yes(ReviewProgress::Submitted);
-                if let (true, Some(mr)) = (is_awaited, &entry.mr)
+                if let (true, Some(mr)) = (is_awaited && !entry.archived, &entry.mr)
                     && reached.holds(mr)
                 {
                     let stale = entry.last_seen_ms != now_ms || gaps.readings.contains(&mr.id);
@@ -1076,7 +1239,12 @@ impl WatchState {
             };
             let is_open = matches!(entry.state, Known::Yes(MrState::Opened) | Known::No);
             let problems = entry.problems();
-            if !entry.present || !is_open || entry.sources.is_empty() || problems.is_empty() {
+            if !entry.present
+                || entry.archived
+                || !is_open
+                || entry.sources.is_empty()
+                || problems.is_empty()
+            {
                 continue;
             }
             let own =
@@ -1114,6 +1282,7 @@ impl WatchedMr {
             state: Known::Yes(MrState::Opened),
             blocking_discussions: Known::Yes(false),
             present: true,
+            archived: false,
             last_seen_ms: now_ms,
         }
     }
@@ -1131,8 +1300,20 @@ impl WatchedMr {
             state: Known::No,
             blocking_discussions: Known::No,
             present: true,
+            archived: false,
             last_seen_ms: now_ms,
         }
+    }
+
+    /// Forgets what was read before its project was hidden as archived: its next reading is a
+    /// silent baseline, so what happened meanwhile is not news.
+    fn start_over(&mut self) {
+        *self = Self {
+            mr: self.mr.take(),
+            sources: std::mem::take(&mut self.sources),
+            present: self.present,
+            ..Self::unread(self.last_seen_ms)
+        };
     }
 
     fn problems(&self) -> Vec<Problem> {
@@ -1926,6 +2107,7 @@ mod tests {
                 .map(|project| (ProjectId(*project), None))
                 .collect(),
             pins: pins.iter().map(|pin| pin.parse().unwrap()).collect(),
+            archived: Archived::Excluded,
         }
     }
 
@@ -2616,5 +2798,117 @@ mod tests {
         let alerts = see_authored(&mut state, vec![reading]);
         assert_eq!(comment_ids(&alerts), [101]);
         assert!(!alerts[0].news.conflict, "a first reading of the conflict");
+    }
+
+    /// A scan of the review requests `listed`, archived projects left out, after asking about
+    /// the projects of `asked`.
+    fn see_reviews_without_archived(
+        state: &mut WatchState,
+        listed: Vec<(OpenMr, Reading)>,
+        asked: &[(u64, Known<bool>)],
+    ) -> Vec<Alert> {
+        let (listed, readings): (Vec<OpenMr>, Vec<Reading>) = listed.into_iter().unzip();
+        let archiving = Archiving::new(
+            Archived::Excluded,
+            &listed,
+            asked
+                .iter()
+                .map(|(project, answer)| (ProjectId(*project), answer.clone())),
+        );
+        let observation = Observation {
+            reviews: Known::Yes(listed),
+            archiving,
+            readings,
+            ..Observation::default()
+        };
+        state.observe(observation, &Coverage::default(), ME, NOW)
+    }
+
+    fn awaited(state: &WatchState) -> Vec<u64> {
+        let attention = state.attention(&Coverage::default(), &Gaps::default(), NOW);
+        attention.iter().map(|item| item.mr.id.0).collect()
+    }
+
+    #[test]
+    fn a_review_request_hidden_by_archiving_is_neither_lost_nor_told_again() {
+        let awaiting = || review_in(20, ELSEWHERE, Known::Yes(ReviewProgress::Awaiting));
+        let mut state = WatchState::default();
+        see_reviews_without_archived(&mut state, vec![awaiting()], &[]);
+        assert_eq!(awaited(&state), [20]);
+
+        // Gone from the listing, and GitLab cannot tell why: kept as it stands.
+        let alerts = see_reviews_without_archived(&mut state, vec![], &[(ELSEWHERE, Known::No)]);
+        assert_eq!(alerts, []);
+        assert_eq!(awaited(&state), [20], "last known");
+        assert_eq!(
+            state.archiving_to_ask(
+                &Coverage::default(),
+                &Observation {
+                    reviews: Known::Yes(Vec::new()),
+                    ..Observation::default()
+                }
+            ),
+            [ProjectId(ELSEWHERE)].into(),
+            "asked again"
+        );
+
+        // Archived: hidden, and no longer asked about.
+        see_reviews_without_archived(&mut state, vec![], &[(ELSEWHERE, Known::Yes(true))]);
+        assert_eq!(awaited(&state), Vec::<u64>::new());
+        let empty = Observation {
+            reviews: Known::Yes(Vec::new()),
+            ..Observation::default()
+        };
+        assert_eq!(
+            state.archiving_to_ask(&Coverage::default(), &empty),
+            BTreeSet::new()
+        );
+        see_reviews_without_archived(&mut state, vec![], &[]);
+        assert_eq!(awaited(&state), Vec::<u64>::new());
+
+        // Back: history, shown again.
+        let alerts = see_reviews_without_archived(&mut state, vec![awaiting()], &[]);
+        assert_eq!(alerts, []);
+        assert_eq!(awaited(&state), [20]);
+
+        // Reviewed, then asked again while hidden: history too.
+        let submitted = review_in(20, ELSEWHERE, Known::Yes(ReviewProgress::Submitted));
+        see_reviews_without_archived(&mut state, vec![submitted], &[]);
+        assert_eq!(awaited(&state), Vec::<u64>::new());
+        see_reviews_without_archived(&mut state, vec![], &[(ELSEWHERE, Known::Yes(true))]);
+        let alerts = see_reviews_without_archived(&mut state, vec![awaiting()], &[]);
+        assert_eq!(alerts, [], "asked again while hidden");
+        assert_eq!(awaited(&state), [20]);
+
+        // Hidden again, then active but withdrawn meanwhile: asking again is news.
+        see_reviews_without_archived(&mut state, vec![], &[(ELSEWHERE, Known::Yes(true))]);
+        see_reviews_without_archived(&mut state, vec![], &[(ELSEWHERE, Known::Yes(false))]);
+        assert_eq!(awaited(&state), Vec::<u64>::new());
+        let alerts = see_reviews_without_archived(&mut state, vec![awaiting()], &[]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].news.review_request,
+            Some(ReviewRequestKind::First)
+        );
+    }
+
+    #[test]
+    fn including_archived_projects_again_makes_their_review_requests_history() {
+        let mut state = WatchState::default();
+        see_reviews_without_archived(&mut state, vec![], &[]);
+        // Kept by GitLab now: one never seen, asked long ago.
+        let listed = vec![review_in(
+            20,
+            ELSEWHERE,
+            Known::Yes(ReviewProgress::Awaiting),
+        )];
+        assert_eq!(see_reviews(&mut state, listed), []);
+        assert_eq!(awaited(&state), [20]);
+        let listed = vec![review_in(
+            21,
+            ELSEWHERE,
+            Known::Yes(ReviewProgress::Awaiting),
+        )];
+        assert_eq!(see_reviews(&mut state, listed).len(), 1, "then news again");
     }
 }

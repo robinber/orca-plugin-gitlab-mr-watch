@@ -2,7 +2,8 @@
 //!
 //! Without any project, the watch covers the user's own merge requests and review requests
 //! wherever they are, as before projects could be named. Once projects are named, those are
-//! followed only in them. Pinned merge requests add to either, wherever they are.
+//! followed only in them. Pinned merge requests add to either, wherever they are. Unless the
+//! person asks otherwise, merge requests of archived projects are left out of all of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -15,13 +16,42 @@ pub(crate) const MAX_PROJECTS: usize = 50;
 pub(crate) const MAX_PINS: usize = 100;
 
 /// The choice as the plugin passes it, checked whole before any reading.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scope {
     #[serde(default)]
     pub(crate) projects: Vec<FollowedProject>,
     #[serde(default)]
     pub(crate) pins: Vec<Pin>,
+    /// Leaves out the merge requests of archived projects. A scope that does not say, as every
+    /// one before this choice existed, does.
+    #[serde(default = "excluded", rename = "excludeArchived")]
+    pub(crate) exclude_archived: bool,
+}
+
+fn excluded() -> bool {
+    true
+}
+
+impl Default for Scope {
+    /// The user's own merge requests and review requests wherever they are, archived projects
+    /// left out.
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            pins: Vec::new(),
+            exclude_archived: excluded(),
+        }
+    }
+}
+
+/// Whether merge requests of archived projects count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Archived {
+    /// Neither shown nor told, wherever they come from.
+    #[default]
+    Excluded,
+    Included,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -116,6 +146,7 @@ pub(crate) struct Coverage {
     /// Projects whose merge requests of everyone are followed, with their label filter.
     pub(crate) everyone: BTreeMap<ProjectId, Option<Label>>,
     pub(crate) pins: Vec<Pin>,
+    pub(crate) archived: Archived,
 }
 
 impl Coverage {
@@ -139,6 +170,11 @@ impl Coverage {
                 .map(|(id, project)| (id, project.label.clone()))
                 .collect(),
             pins: scope.pins.clone(),
+            archived: if scope.exclude_archived {
+                Archived::Excluded
+            } else {
+                Archived::Included
+            },
         }
     }
 }
@@ -158,6 +194,29 @@ mod tests {
             assert_eq!(coverage.personal, Reach::Everywhere);
             assert!(coverage.personal.covers(ProjectId(9)));
         }
+    }
+
+    #[test]
+    fn archived_projects_are_left_out_unless_the_scope_includes_them() {
+        for (text, expected) in [
+            ("{}", Archived::Excluded),
+            (r#"{"projects":[],"pins":["g/p!1"]}"#, Archived::Excluded),
+            (r#"{"excludeArchived":true}"#, Archived::Excluded),
+            (r#"{"excludeArchived":false}"#, Archived::Included),
+            (
+                r#"{"projects":[{"path":"g/p"}],"excludeArchived":false}"#,
+                Archived::Included,
+            ),
+        ] {
+            let coverage = Coverage::new(&scope(text).unwrap(), &BTreeMap::new());
+            assert_eq!(coverage.archived, expected, "{text}");
+        }
+        assert_eq!(
+            Coverage::new(&Scope::default(), &BTreeMap::new()).archived,
+            Archived::Excluded,
+            "without a scope, as the plugin passes none by default"
+        );
+        assert_eq!(Coverage::default().archived, Archived::Excluded);
     }
 
     #[test]
@@ -213,6 +272,9 @@ mod tests {
             r#"{"pins":["https://gitlab.example/g/p/-/merge_requests/1"]}"#,
             r#"{"pins":["g/p!1","G/p!1"]}"#,
             r#"{"other":1}"#,
+            r#"{"excludeArchived":"false"}"#,
+            r#"{"excludeArchived":null}"#,
+            r#"{"exclude_archived":false}"#,
             &format!(r#"{{"pins":[{pins}]}}"#),
         ] {
             assert!(scope(text).is_err(), "{text:?} was accepted");

@@ -4,14 +4,17 @@
 //! sent. An alert leaves the outbox only once Orca accepted it, so a crash or a refusal delays it
 //! and the request id of the attempt keeps a retry from delivering it twice. An attempt that can
 //! no longer be repeated as it was, because its bot or the wording changed, is looked up first.
+//! An alert whose project may have been archived waits until a scan can tell.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use uuid::Uuid;
 
-use crate::domain::{BotId, Host, Label, MergedMr, ProjectId, ProjectPath, UserId};
+use crate::archiving::Archiving;
+use crate::domain::{BotId, Host, Label, MergedMr, MrId, OpenMr, ProjectId, ProjectPath, UserId};
 use crate::gitlab::{GitLab, GitLabError};
 use crate::message;
 use crate::orca::{Bot, Handoff, Orca, OrcaError};
@@ -19,7 +22,7 @@ use crate::process::Cancel;
 use crate::report::{
     AlertReport, AttentionReport, Delivery, MessageReport, Recipient, ScanReport, Status, describe,
 };
-use crate::scope::{Coverage, Scope};
+use crate::scope::{Archived, Coverage, Scope};
 use crate::store::{self, ScanLock, Store, StoreError};
 use crate::watch::{
     ATTENTION_LIMIT, Alert, Known, Observation, PendingAlert, Planned, Reading, WatchState,
@@ -79,6 +82,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         }
         let counts = state.counts(&coverage, &observation, me.id);
         let gaps = state.gaps(&observation);
+        let unsure = state.unsure_alerts(&observation.archiving);
         let baseline = state.is_first_reading(&observation);
         for alert in state.observe(observation, &coverage, me.id, self.now_ms) {
             state.enqueue(alert);
@@ -102,11 +106,15 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
 
         let recipient = self.recipient(&state, &mut errors);
         let alerts = match &lock {
-            None => state.outbox.iter().map(|one| self.preview(one)).collect(),
+            None => state
+                .outbox
+                .iter()
+                .map(|one| self.preview(one, &unsure))
+                .collect(),
             Some(lock) => {
                 let store = Saver { store, lock };
                 store.save(&state)?;
-                self.deliver(&store, &mut state, &recipient, &mut errors)?
+                self.deliver(&store, &mut state, &recipient, &unsure, &mut errors)?
             }
         };
         let pending = state.outbox.len();
@@ -191,37 +199,22 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         coverage: &Coverage,
         errors: &mut Vec<String>,
     ) -> Observation {
-        let authored = keep(
-            self.gitlab.authored_open(me),
-            "tes merge requests ouvertes",
-            errors,
-        );
-        let reviews = keep(
-            self.gitlab.review_requested_open(me),
-            "tes demandes de review",
-            errors,
-        );
-        let everyone: Vec<(&ProjectPath, ProjectId, Option<&Label>)> = state
-            .targets
-            .paths
-            .iter()
-            .filter_map(|(path, id)| Some((path, *id, coverage.everyone.get(id)?.as_ref())))
-            .collect();
-        let listed = in_parallel(&everyone, |(_, id, label)| {
-            self.gitlab.project_open(*id, *label)
-        });
-        let projects = everyone
-            .iter()
-            .zip(listed)
-            .map(|((path, id, _), listed)| {
-                (
-                    *id,
-                    keep(listed, &format!("merge requests de {path}"), errors),
-                )
-            })
-            .collect();
+        let archived = coverage.archived;
+        let mut observation = Observation {
+            authored: keep(
+                self.gitlab.authored_open(me, archived),
+                "tes merge requests ouvertes",
+                errors,
+            ),
+            reviews: keep(
+                self.gitlab.review_requested_open(me, archived),
+                "tes demandes de review",
+                errors,
+            ),
+            ..Observation::default()
+        };
         let read = in_parallel(&coverage.pins, |pin| self.gitlab.pinned(pin));
-        let pins = coverage
+        observation.pins = coverage
             .pins
             .iter()
             .zip(read)
@@ -232,29 +225,92 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
                 )
             })
             .collect();
+        observation.archiving = self.ask_archiving(state, coverage, &observation, errors);
+        observation.projects = self.read_projects(state, coverage, &observation.archiving, errors);
         // After the open ones, so a merge request that merges meanwhile is in one listing at least.
-        let merged = keep(
-            self.read_merged(me, state),
+        observation.merged = keep(
+            self.read_merged(me, state, archived),
             "tes merge requests fusionnées",
             errors,
         );
-        let mut observation = Observation {
-            authored,
-            reviews,
-            merged,
-            projects,
-            pins,
-            readings: Vec::new(),
-        };
         let plan = state.plan(coverage, &observation, me);
         observation.readings = self.read_planned(&plan, errors);
         observation
     }
 
-    fn read_merged(&self, me: UserId, state: &WatchState) -> Result<Vec<MergedMr>, GitLabError> {
+    /// Asks GitLab, once per project, what the listings across projects could not tell.
+    fn ask_archiving(
+        &self,
+        state: &WatchState,
+        coverage: &Coverage,
+        observation: &Observation,
+        errors: &mut Vec<String>,
+    ) -> Archiving {
+        let asked: Vec<ProjectId> = state
+            .archiving_to_ask(coverage, observation)
+            .into_iter()
+            .collect();
+        let answers = in_parallel(&asked, |project| self.gitlab.project_archived(*project));
+        let answers: Vec<(ProjectId, Known<bool>)> = asked
+            .into_iter()
+            .zip(answers)
+            .map(|(project, answer)| {
+                let what = format!("archivage du projet {project}");
+                (project, keep(answer, &what, errors))
+            })
+            .collect();
+        let listed = [&observation.authored, &observation.reviews]
+            .into_iter()
+            .filter_map(|listing| match listing {
+                Known::Yes(listed) => Some(listed),
+                Known::No => None,
+            })
+            .flatten();
+        Archiving::new(coverage.archived, listed, answers)
+    }
+
+    /// Lists the projects followed for everyone, but those `archiving` holds back. One whose
+    /// archiving could not be asked is not listed, as if its listing failed.
+    fn read_projects(
+        &self,
+        state: &WatchState,
+        coverage: &Coverage,
+        archiving: &Archiving,
+        errors: &mut Vec<String>,
+    ) -> BTreeMap<ProjectId, Known<Vec<OpenMr>>> {
+        let everyone: Vec<(&ProjectPath, ProjectId, Option<&Label>)> = state
+            .targets
+            .paths
+            .iter()
+            .filter_map(|(path, id)| Some((path, *id, coverage.everyone.get(id)?.as_ref())))
+            .filter(|(_, id, _)| !archiving.holds_back(*id))
+            .collect();
+        let listed = in_parallel(&everyone, |(_, id, label)| {
+            self.gitlab.project_open(*id, *label)
+        });
+        everyone
+            .iter()
+            .zip(listed)
+            .map(|((path, id, _), listed)| {
+                (
+                    *id,
+                    keep(listed, &format!("merge requests de {path}"), errors),
+                )
+            })
+            .collect()
+    }
+
+    fn read_merged(
+        &self,
+        me: UserId,
+        state: &WatchState,
+        archived: Archived,
+    ) -> Result<Vec<MergedMr>, GitLabError> {
         match &state.merges {
-            Known::Yes(log) => self.gitlab.merged_updated_from(me, log.listed_from()),
-            Known::No => self.gitlab.merged_updated_last(me),
+            Known::Yes(log) => self
+                .gitlab
+                .merged_updated_from(me, log.listed_from(), archived),
+            Known::No => self.gitlab.merged_updated_last(me, archived),
         }
     }
 
@@ -314,12 +370,14 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         }
     }
 
-    /// Sends the outbox in order. An alert that cannot be sent stays, and the others still go.
+    /// Sends the outbox in order. An alert that cannot be sent stays, and the others still go;
+    /// those `unsure` names wait for a scan that can tell whether their project is archived.
     fn deliver(
         &self,
         store: &Saver<'_>,
         state: &mut WatchState,
         recipient: &Recipient,
+        unsure: &BTreeSet<MrId>,
         errors: &mut Vec<String>,
     ) -> Result<Vec<AlertReport>, StoreError> {
         let mut reports = Vec::new();
@@ -327,7 +385,9 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         while let Some(pending) = state.outbox.get_mut(kept) {
             let alert = pending.alert.clone();
             let step = match recipient {
-                Recipient::Available { id, .. } if !self.cancel.is_triggered() => {
+                Recipient::Available { id, .. }
+                    if !self.cancel.is_triggered() && !unsure.contains(&alert.mr.id) =>
+                {
                     self.next_step(pending, id)
                 }
                 _ => Ok(Step::Wait),
@@ -389,7 +449,11 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         }
     }
 
-    fn preview(&self, pending: &PendingAlert) -> AlertReport {
+    /// What a live scan would send; an alert it would keep waiting is shown as such.
+    fn preview(&self, pending: &PendingAlert, unsure: &BTreeSet<MrId>) -> AlertReport {
+        if unsure.contains(&pending.alert.mr.id) {
+            return self.alert_report(&pending.alert, Delivery::Pending, None);
+        }
         let message = MessageReport {
             subject: message::subject(&pending.alert),
             body: message::body(&pending.alert, self.host),

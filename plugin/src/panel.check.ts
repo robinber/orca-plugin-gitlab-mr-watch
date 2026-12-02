@@ -89,7 +89,8 @@ export default defineCheck({
           { path: 'groupe/projet', everyone: true, label: 'type::bug' },
           { path: 'groupe/autre', everyone: false }
         ],
-        pins: ['ailleurs/depot!12']
+        pins: ['ailleurs/depot!12'],
+        excludeArchived: true
       },
       lastScan: report({
         followed: 4,
@@ -121,6 +122,12 @@ export default defineCheck({
         attentionTotal: 3,
         attentionAt: Date.now() - 15 * 60_000
       })
+    })
+  ),
+  archivedIncluded: scenario(
+    view({
+      botId: 'id-alpha',
+      scope: { projects: [], pins: [], excludeArchived: false }
     })
   )
 })

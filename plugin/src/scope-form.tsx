@@ -1,4 +1,5 @@
-// The projects and pinned merge requests followed on the host in use, each change saved at once.
+// The projects and pinned merge requests followed on the host in use, and whether archived
+// projects are left out; each change saved at once.
 import {
   atom,
   Button,
@@ -23,6 +24,7 @@ import {
   checkPin,
   checkProjectPath,
   describeScope,
+  excludeArchived,
   type FollowedProject,
   removePin,
   removeProject,
@@ -137,6 +139,19 @@ export function ScopeCard({ view, onSaved }: { view: WatchView; onSaved: OnSaved
       <Stack gap="sm">
         <Text muted size="sm">
           {`${describeScope(scope)} Ce qui existe déjà quand tu ajoutes un dépôt ou une MR est relevé sans alerte, au prochain scan.`}
+        </Text>
+        <Switch
+          label="Exclure les dépôts archivés"
+          checked={scope.excludeArchived}
+          disabled={isSaving}
+          onChange={(checked) =>
+            save(view, { value: excludeArchived(scope, checked), error: null }, onSaved)
+          }
+        />
+        <Text muted size="xs">
+          Dépôts et MR épinglées restent enregistrés. Quand un dépôt redevient visible, son
+          historique est relevé sans alerte et ses problèmes actuels réapparaissent sous « À
+          traiter ».
         </Text>
         {scope.projects.map((project) => (
           <Row key={project.path} gap="sm" align="center" justify="between">

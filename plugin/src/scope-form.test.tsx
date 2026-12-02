@@ -16,15 +16,19 @@ import type { Engine, ScanOptions } from './engine'
 import { HOST, report, view } from './fixtures'
 import * as panelModule from './panel'
 import type { ScanReport } from './protocol'
-import { EMPTY_SCOPE, type Scope } from './scope'
+import { DEFAULT_SCOPE, type Scope } from './scope'
 import { startService, type Service } from './service'
 
 const PROJECT_FIELD = { type: 'Input', label: 'Dépôt à suivre' }
 const LABEL_FIELD = { type: 'Input', label: 'Label (facultatif)' }
 const PIN_FIELD = { type: 'Input', label: 'MR à épingler' }
 const EVERYONE = { type: 'Switch', label: 'Toutes les MR du dépôt, pas seulement les tiennes' }
+const ARCHIVED = { type: 'Switch', label: 'Exclure les dépôts archivés' }
 const FOLLOW = { type: 'Button', text: 'Suivre le dépôt' }
 const PIN = { type: 'Button', text: 'Épingler' }
+
+/** As saved: without the choice about archived projects before 0.6.0. */
+type StoredScope = Omit<Scope, 'excludeArchived'> & { excludeArchived?: boolean }
 
 let panel: TestPanel | undefined
 let worker: TestWorker | undefined
@@ -36,7 +40,7 @@ afterEach(async () => {
 })
 
 async function plugin(
-  options: { lastScan?: ScanReport; scopes?: Record<string, Scope>; gitlabHost?: string } = {}
+  options: { lastScan?: ScanReport; scopes?: Record<string, StoredScope>; gitlabHost?: string } = {}
 ) {
   const scans: ScanOptions[] = []
   const engine: Engine = {
@@ -92,7 +96,8 @@ test('a project and a pin given by their links are saved, shown, and read by the
 
   const scope: Scope = {
     projects: [{ path: 'groupe/projet', everyone: true, label: 'type::bug' }],
-    pins: ['ailleurs/depot!12']
+    pins: ['ailleurs/depot!12'],
+    excludeArchived: true
   }
   assert.deepEqual(stored(host), { [HOST]: scope })
   assert.ok(shown.find({ text: /Toutes les MR avec le label type::bug/ }))
@@ -131,7 +136,11 @@ test('mistakes stay on their field, as typed, and nothing is saved', async () =>
 })
 
 test('a project or a pin is removed at once, and an empty scope follows the user everywhere', async () => {
-  const scope: Scope = { projects: [{ path: 'g/p', everyone: false }], pins: ['g/q!3'] }
+  const scope: Scope = {
+    projects: [{ path: 'g/p', everyone: false }],
+    pins: ['g/q!3'],
+    excludeArchived: true
+  }
   const { panel: shown, host } = await plugin({ scopes: { [HOST]: scope } })
   assert.ok(shown.find({ text: 'Tes MR et tes reviews' }))
   await shown.press({ type: 'IconButton', label: 'Désépingler g/q!3' })
@@ -142,7 +151,7 @@ test('a project or a pin is removed at once, and an empty scope follows the user
 })
 
 test('the scope belongs to the host shown, and none is edited without a host', async () => {
-  const scope: Scope = { projects: [], pins: ['g/q!3'] }
+  const scope: Scope = { projects: [], pins: ['g/q!3'], excludeArchived: true }
   const { panel: shown } = await plugin({ gitlabHost: '', scopes: { [HOST]: scope } })
   assert.equal(shown.find(PIN_FIELD), null)
   const { panel: other } = await plugin({
@@ -183,5 +192,44 @@ test('a report of version 0.4.0, without what came later, still shows', async ()
   const { panel: shown } = await plugin({ lastScan: old })
   assert.ok(shown.find({ text: /3 MR, 1 à relire, 0 alerte envoyée\./ }))
   assert.equal(shown.find({ type: 'Card', label: 'À traiter' }), null)
-  assert.deepEqual(EMPTY_SCOPE, { projects: [], pins: [] })
+  assert.deepEqual(DEFAULT_SCOPE, { projects: [], pins: [], excludeArchived: true })
+})
+
+test('archived projects are left out by default, and the choice is kept per host on its own', async () => {
+  // Saved by 0.5.0, without the choice: archived projects are left out all the same.
+  const old = { projects: [], pins: ['g/q!3'] }
+  const { panel: shown, host, scans } = await plugin({ lastScan: report(), scopes: { [HOST]: old } })
+  assert.equal(shown.valueOf(ARCHIVED), true)
+  assert.ok(shown.find({ text: /dépôts archivés ne sont ni affichées ni signalées/ }))
+  assert.ok(shown.find({ text: /restent enregistrés/ }))
+
+  await shown.toggle(ARCHIVED)
+  const included: Scope = { projects: [], pins: ['g/q!3'], excludeArchived: false }
+  assert.deepEqual(stored(host), { [HOST]: included })
+  assert.equal(shown.valueOf(ARCHIVED), false)
+  assert.ok(shown.find({ text: /dépôts archivés sont suivies comme les autres/ }))
+  assert.ok(shown.find({ text: 'g/q!3' }), 'the pin stays')
+  assert.equal(scans.length, 0, 'saving reads nothing by itself')
+
+  // Without any project or pin, the choice is still kept.
+  await shown.press({ type: 'IconButton', label: 'Désépingler g/q!3' })
+  const alone: Scope = { projects: [], pins: [], excludeArchived: false }
+  assert.deepEqual(stored(host), { [HOST]: alone })
+  await shown.press({ text: 'Scanner maintenant' })
+  assert.deepEqual(
+    scans.map((scan) => scan.scope),
+    [alone]
+  )
+  assert.equal((await open(host)).valueOf(ARCHIVED), false, 'kept when the panel reopens')
+
+  const { panel: other } = await plugin({
+    gitlabHost: 'gitlab.other.example',
+    scopes: stored(host) as Record<string, StoredScope>
+  })
+  assert.equal(other.valueOf(ARCHIVED), true, 'another host has its own')
+
+  const reopened = await open(host)
+  await reopened.toggle(ARCHIVED)
+  assert.deepEqual(stored(host), {}, 'back to the default, nothing is left')
+  assert.deepEqual([...reopened.refusals, ...reopened.warnings], [])
 })

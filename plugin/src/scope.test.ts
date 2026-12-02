@@ -10,7 +10,9 @@ import {
   checkProjectPath,
   checkScope,
   describeScope,
-  EMPTY_SCOPE,
+  DEFAULT_SCOPE,
+  excludeArchived,
+  isDefaultScope,
   MAX_PINS,
   MAX_PROJECTS,
   removePin,
@@ -100,19 +102,20 @@ test('a label is one name, trimmed, without comma nor control character', () => 
 })
 
 test('the same project or pin is not followed twice, nor beyond the limits', () => {
-  let scope: Scope = EMPTY_SCOPE
+  let scope: Scope = DEFAULT_SCOPE
   scope = addProject(scope, { path: 'g/p', everyone: false }).value ?? scope
   assert.match(addProject(scope, { path: 'G/P', everyone: true }).error ?? '', /déjà suivi/)
   scope = addPin(scope, 'g/p!1').value ?? scope
   assert.match(addPin(scope, 'G/p!1').error ?? '', /déjà épinglée/)
-  assert.deepEqual(removePin(removeProject(scope, 'g/p'), 'g/p!1'), EMPTY_SCOPE)
+  assert.deepEqual(removePin(removeProject(scope, 'g/p'), 'g/p!1'), DEFAULT_SCOPE)
 
   const full: Scope = {
     projects: Array.from({ length: MAX_PROJECTS }, (_, index) => ({
       path: `g/p${index}`,
       everyone: false
     })),
-    pins: Array.from({ length: MAX_PINS }, (_, index) => `g/p!${index + 1}`)
+    pins: Array.from({ length: MAX_PINS }, (_, index) => `g/p!${index + 1}`),
+    excludeArchived: true
   }
   assert.equal(checkScope(full).error, null)
   assert.match(addProject(full, { path: 'g/q', everyone: false }).error ?? '', /Au plus 50/)
@@ -127,7 +130,13 @@ test('a whole scope keeps only the fields the engine reads', () => {
   })
   assert.deepEqual(read.value, {
     projects: [{ path: 'g/p', everyone: true, label: 'bug' }],
-    pins: ['g/q!2']
+    pins: ['g/q!2'],
+    excludeArchived: true
+  })
+  assert.deepEqual(checkScope({ projects: [], pins: [], excludeArchived: false }).value, {
+    projects: [],
+    pins: [],
+    excludeArchived: false
   })
   for (const value of [
     null,
@@ -135,24 +144,46 @@ test('a whole scope keeps only the fields the engine reads', () => {
     'x',
     { projects: [] },
     { pins: [] },
-    { projects: [{}], pins: [] }
+    { projects: [{}], pins: [] },
+    { projects: [], pins: [], excludeArchived: 'false' },
+    { projects: [], pins: [], excludeArchived: null },
+    { projects: [], pins: [], excludeArchived: 0 }
   ]) {
     assert.notEqual(checkScope(value).error, null, JSON.stringify(value))
   }
 })
 
 test('the scope says what it follows', () => {
-  assert.match(describeScope(EMPTY_SCOPE), /dans tous les dépôts/)
-  const named = { projects: [{ path: 'g/p', everyone: false }], pins: [] }
+  assert.match(describeScope(DEFAULT_SCOPE), /dans tous les dépôts/)
+  assert.match(describeScope(DEFAULT_SCOPE), /archivés ne sont ni affichées ni signalées/)
+  const named = { projects: [{ path: 'g/p', everyone: false }], pins: [], excludeArchived: false }
   assert.match(describeScope(named), /ne sont suivies que dans les dépôts ci-dessous/)
+  assert.match(describeScope(named), /archivés sont suivies comme les autres/)
+})
+
+test('leaving out archived projects keeps projects and pins, and only its default is no scope', () => {
+  const scope: Scope = { projects: [{ path: 'g/p', everyone: false }], pins: ['g/q!1'], excludeArchived: true }
+  const included = excludeArchived(scope, false)
+  assert.deepEqual(included, { ...scope, excludeArchived: false })
+  assert.deepEqual(excludeArchived(included, true), scope)
+  assert.equal(isDefaultScope(DEFAULT_SCOPE), true)
+  assert.equal(isDefaultScope(excludeArchived(DEFAULT_SCOPE, false)), false)
+  assert.equal(isDefaultScope(scope), false)
 })
 
 const ACCEPTED_SCOPES: Scope[] = [
-  { projects: [{ path: 'g/sub/p.x', everyone: true, label: 'type::bug & co/é' }], pins: [] },
-  { projects: [{ path: 'g/p', everyone: false }], pins: ['autre/depot!12'] },
-  { projects: [], pins: ['g/p!1', 'g/p!2'] }
+  {
+    projects: [{ path: 'g/sub/p.x', everyone: true, label: 'type::bug & co/é' }],
+    pins: [],
+    excludeArchived: true
+  },
+  { projects: [{ path: 'g/p', everyone: false }], pins: ['autre/depot!12'], excludeArchived: false },
+  { projects: [], pins: ['g/p!1', 'g/p!2'], excludeArchived: true },
+  { projects: [], pins: [], excludeArchived: false }
 ]
 const REFUSED_SCOPES: unknown[] = [
+  { projects: [], pins: [], excludeArchived: 'false' },
+  { projects: [], pins: [], excludeArchived: null },
   { projects: [{ path: 'p', everyone: false }], pins: [] },
   { projects: [{ path: 'g/p', everyone: false, label: 'x' }], pins: [] },
   { projects: [{ path: 'g/p', everyone: true, label: 'a,b' }], pins: [] },

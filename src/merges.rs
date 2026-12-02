@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{MergedMr, MrId, MrRef};
+use crate::domain::{MergedMr, MrId, MrRef, ProjectId};
 use crate::timestamp::Timestamp;
 
 /// How far back each listing goes before the latest merge known. GitLab marks a merge request as
@@ -99,6 +99,12 @@ impl MergeLog {
     pub(crate) fn give_up_late_readings(&mut self, now_ms: u64) {
         self.unread
             .retain(|unread| now_ms.saturating_sub(unread.noticed_ms) < LAST_READING_MS);
+    }
+
+    /// Gives up the last readings of the merge requests of projects `hidden` names, as archived
+    /// ones left out: what they would tell is not news to anyone.
+    pub(crate) fn abandon(&mut self, hidden: impl Fn(ProjectId) -> bool) {
+        self.unread.retain(|unread| !hidden(unread.mr.project_id));
     }
 
     /// A merge not dated yet is left to a later listing.
@@ -214,6 +220,18 @@ mod tests {
 
         let mut log = MergeLog::starting_after(&dated());
         assert_eq!(record(&mut log, dated()), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn the_last_readings_of_hidden_projects_are_given_up_and_the_others_kept() {
+        let mut log = MergeLog::starting_after(&[]);
+        let mut elsewhere = merged(9, 420, 420);
+        elsewhere.mr.project_id = ProjectId(4);
+        log.record(vec![merged(8, 410, 410), elsewhere], 1_000);
+        log.abandon(|project| project == ProjectId(4));
+        assert_eq!(ids(&log.to_read(&[])), [8]);
+        log.abandon(|_| false);
+        assert_eq!(ids(&log.to_read(&[])), [8]);
     }
 
     #[test]

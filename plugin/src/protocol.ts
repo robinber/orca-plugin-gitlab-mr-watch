@@ -62,7 +62,8 @@ export type WatchView = {
   host: string
   intervalMinutes: number
   botId: string
-  /** What is followed on `host`; empty follows the user's own merge requests and reviews. */
+  /** What is followed on `host`; by default the user's own merge requests and reviews,
+   *  archived projects left out. */
   scope: Scope
   /** The last scans of `host`; those of another host are kept but not shown. */
   lastScan: ScanReport | null

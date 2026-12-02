@@ -2,7 +2,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Engine } from './engine'
 import type { ScanMode, ScanReport, SettingsChange, WatchView } from './protocol'
-import { checkScope, EMPTY_SCOPE, isEmptyScope, type Scope } from './scope'
+import { checkScope, DEFAULT_SCOPE, isDefaultScope, type Scope } from './scope'
 import {
   checkHost,
   checkInterval,
@@ -42,7 +42,7 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
   const lastScanOf = (host: string): ScanReport | null =>
     lastScans.find((scan) => scan.host === host) ?? null
 
-  const scopeOf = (host: string): Scope => scopes[host] ?? EMPTY_SCOPE
+  const scopeOf = (host: string): Scope => scopes[host] ?? DEFAULT_SCOPE
 
   const view = (): WatchView => ({
     running: running?.mode ?? null,
@@ -198,7 +198,7 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
     }
     const checked = accepted(checkScope(scope))
     const next = { ...scopes }
-    if (isEmptyScope(checked)) {
+    if (isDefaultScope(checked)) {
       delete next[settings.host]
     } else {
       next[settings.host] = checked
@@ -292,7 +292,7 @@ function asScopes(value: unknown): Record<string, Scope> {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
     for (const [host, scope] of Object.entries(value)) {
       const checked = checkScope(scope)
-      if (checked.value !== null && !isEmptyScope(checked.value)) {
+      if (checked.value !== null && !isDefaultScope(checked.value)) {
         kept[host] = checked.value
       }
     }

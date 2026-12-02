@@ -77,7 +77,16 @@ impl Bench {
         bench.answer(&reviewers_endpoint(3, 10), "");
         bench.approvals(10, &[]);
         bench.notes(&[]);
+        for project in [3, 4, 7, 9] {
+            bench.archived(project, false);
+        }
         bench
+    }
+
+    /// Whether GitLab says `project` is archived.
+    fn archived(&self, project: u64, archived: bool) {
+        let answer = json!({"id": project, "name": "MARQUEUR-PROJET", "archived": archived});
+        self.answer(&format!("projects/{project}"), &answer.to_string());
     }
 
     /// What the first listing finds merged; the later ones start an hour before the last.
@@ -201,19 +210,18 @@ fn parse(output: &Output) -> Value {
 
 fn listing(filter: &str) -> String {
     format!(
-        "merge_requests?scope=all&state=opened&{filter}=1&per_page=100&order_by=created_at&sort=asc"
+        "merge_requests?scope=all&state=opened&{filter}=1&non_archived=true&per_page=100&order_by=created_at&sort=asc"
     )
 }
 
-const MERGED_LAST: &str =
-    "merge_requests?scope=all&state=merged&author_id=1&per_page=100&order_by=updated_at&sort=desc";
+const MERGED_LAST: &str = "merge_requests?scope=all&state=merged&author_id=1&non_archived=true&per_page=100&order_by=updated_at&sort=desc";
 /// Where listings start when nothing had merged, and after a merge of [`merged_mr`].
 const HOUR_BEFORE_MERGES: &str = "1970-01-01T00%3A00%3A00.000Z";
 const HOUR_BEFORE_MERGE: &str = "2001-09-09T00%3A46%3A40.000Z";
 
 fn merged_from(moment: &str) -> String {
     format!(
-        "merge_requests?scope=all&state=merged&author_id=1&updated_after={moment}&per_page=100&order_by=created_at&sort=asc"
+        "merge_requests?scope=all&state=merged&author_id=1&non_archived=true&updated_after={moment}&per_page=100&order_by=created_at&sort=asc"
     )
 }
 
@@ -975,6 +983,99 @@ fn a_scope_reads_projects_and_pins_by_their_encoded_paths_and_starts_silently() 
     assert!(
         !log.contains("projects/7/") && !log.contains("autre%2Fdepot"),
         "{log}"
+    );
+}
+
+#[test]
+fn archived_projects_are_asked_about_once_and_hidden_unless_the_scope_includes_them() {
+    let bench = Bench::with_scope();
+    bench.archived(9, true);
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
+    assert_eq!((code, &report["status"]), (0, &json!("ok")), "{report}");
+    assert_eq!(report["followed"], json!(1), "30 only");
+    assert_eq!(
+        report["attention"],
+        json!([]),
+        "the pin in conflict is hidden"
+    );
+    let log = bench.read("glab.log");
+    let asked: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("projects/9"))
+        .collect();
+    assert_eq!(
+        asked,
+        ["projects/9"],
+        "asked once, nothing of it read: {log}"
+    );
+    for filter in ["author_id", "reviewer_id"] {
+        assert!(log.lines().any(|line| line == listing(filter)), "{log}");
+    }
+    assert!(log.lines().any(|line| line == MERGED_LAST), "{log}");
+
+    // Included: said to GitLab, and nothing asked.
+    let included = SCOPE.replace(r#""pins""#, r#""excludeArchived":false,"pins""#);
+    for (filter, answer) in [
+        ("author_id", mr(10).to_string()),
+        ("reviewer_id", String::new()),
+    ] {
+        bench.answer(&listing(filter).replace("=true", "=false"), &answer);
+    }
+    bench.answer(
+        &merged_from(HOUR_BEFORE_MERGES).replace("=true", "=false"),
+        "",
+    );
+    fs::remove_file(bench.path("glab.log")).unwrap();
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", &included]);
+    assert_eq!((code, &report["status"]), (0, &json!("ok")), "{report}");
+    assert_eq!(report["followed"], json!(2));
+    assert_eq!(report["attention"][0]["reference"], json!("autre/depot!40"));
+    assert!(!bench.path("sent.log").exists(), "shown again silently");
+    let log = bench.read("glab.log");
+    assert_eq!(log.matches("non_archived=false").count(), 3, "{log}");
+    assert!(!log.contains("non_archived=true"), "{log}");
+    assert!(!log.lines().any(|line| line == "projects/9"), "{log}");
+
+    // Without anything else.
+    fs::remove_file(bench.path("glab.log")).unwrap();
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", r#"--scope={"excludeArchived":false}"#]);
+    assert_eq!((code, &report["status"]), (0, &json!("ok")), "{report}");
+    let log = bench.read("glab.log");
+    assert_eq!(log.matches("non_archived=false").count(), 3, "{log}");
+    let is_project = |line: &str| {
+        line.strip_prefix("projects/")
+            .is_some_and(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    assert!(!log.lines().any(is_project), "nothing asked: {log}");
+}
+
+#[test]
+fn an_answer_that_does_not_say_whether_a_project_is_archived_holds_it_back() {
+    let bench = Bench::with_scope();
+    bench.answer("projects/9", r#"{"id":9,"name":"MARQUEUR-PROJET"}"#);
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
+    assert_eq!(
+        (code, &report["status"]),
+        (3, &json!("partial")),
+        "{report}"
+    );
+    assert_eq!(report["followed"], json!(1));
+    assert_eq!(
+        report["attention"],
+        json!([]),
+        "never read, so nothing known"
+    );
+    let errors = report["errors"].to_string();
+    assert!(errors.contains("did not tell whether"), "{errors}");
+    assert_no_free_text(&errors);
+
+    bench.archived(9, false);
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
+    assert_eq!((code, &report["followed"]), (0, &json!(2)), "{report}");
+    assert_eq!(report["attention"][0]["reference"], json!("autre/depot!40"));
+    assert!(
+        !bench.path("sent.log").exists(),
+        "its first reading is silent"
     );
 }
 

@@ -50,8 +50,9 @@ Dans le panneau GitLab MR Watch :
    alertes attendent et le panneau dit pourquoi.
 3. **Intervalle de scan** : 5 minutes par défaut, de 1 à 240. Un scan fait quelques lectures de liste
    et quatre lectures par MR ouverte suivie ; cinq minutes gardent une charge faible.
-4. **Périmètre suivi** (facultatif) : les dépôts et MR épinglées de cet hôte, voir plus bas. Chaque
-   ajout ou retrait est enregistré tout de suite et compte au scan suivant.
+4. **Périmètre suivi** (facultatif) : les dépôts et MR épinglées de cet hôte, et le réglage
+   « Exclure les dépôts archivés », activé par défaut ; voir plus bas. Chaque changement est
+   enregistré tout de suite et compte au scan suivant.
 
 Dès que l'hôte est enregistré, le premier scan note l'existant sans rien envoyer. Les réglages du
 plugin dans Orca montrent les mêmes valeurs.
@@ -77,6 +78,28 @@ Le périmètre est gardé par hôte. Une MR atteinte par plusieurs voies n'est l
 Ce qu'une cible contient au moment où tu l'ajoutes est relevé sans alerte ; retirer une cible oublie ce
 qu'elle seule apportait, et la rajouter refait ce relevé silencieux. Un chemin que GitLab ne connaît
 pas est signalé à chaque scan et ne suit rien.
+
+### Dépôts archivés
+
+Le réglage « Exclure les dépôts archivés » est activé par défaut sur chaque hôte, y compris après une
+mise à jour depuis la 0.5.0. Il est gardé par hôte, même sans dépôt ni épingle. Tant qu'il est
+activé, une MR dont le dépôt est archivé n'est ni affichée, ni comptée, ni signalée, quelle que soit
+la voie qui l'atteint : tes MR, tes reviews, un dépôt nommé, une épingle, une fusion ou sa dernière
+lecture. Les alertes déjà en attente pour ce dépôt sont abandonnées, et un essai à blanc ne les
+montre plus. Les dépôts actifs restent suivis comme avant.
+
+Les dépôts nommés et les MR épinglées restent enregistrés. Quand un dépôt redevient visible, parce
+qu'il est désarchivé ou que tu désactives le réglage, son historique est relevé sans alerte et ses
+problèmes actuels réapparaissent sous « À traiter ». Une fois le réglage désactivé, les MR des dépôts
+archivés sont suivies comme les autres.
+
+Les listes de tes MR, de tes reviews et de tes fusions demandent toujours explicitement à GitLab
+d'inclure ou non les dépôts archivés (`non_archived`), car GitLab n'a pas la même valeur par défaut
+selon la requête. Pour un dépôt que ces listes ne couvrent pas (dépôt nommé, épingle, MR sortie d'une
+liste, alerte ou dernière lecture en attente), le scan lit `projects/:id` une fois par dépôt et par
+scan, et seulement tant que le réglage est activé. Si cette lecture échoue ou ne dit pas si le dépôt
+est archivé, rien n'est conclu : ses MR gardent leur dernier état connu, rien n'est signalé, les
+alertes attendent et le scan suivant reprend.
 
 ## Ce qui est suivi
 
@@ -136,6 +159,12 @@ déplacer ce dossier refait un premier relevé.
   viennent de l'état des relecteurs que donne GitLab ; une instance qui ne le fournit pas n'en
   signale aucune.
 - Plus d'un label par dépôt : le filtre en prend un seul.
+- Un dépôt archivé puis désarchivé avant qu'un scan n'ait jamais lu ses MR : ses demandes de review
+  peuvent alors partir comme nouvelles, et une MR à toi plus récente que toutes celles déjà vues aussi.
+- Une instance qui ignore `non_archived` : ses listes montrent alors les MR des dépôts archivés.
+- Une demande de review arrivée dans un dépôt archivé pendant qu'il était caché : quand il redevient
+  visible, elle est relevée sans alerte, comme son historique.
+- Après un changement du réglage, le panneau montre le dernier relevé jusqu'au scan suivant.
 
 Les fusions de tes MR, elles, se rattrapent : après un arrêt ou une lecture en échec, toutes celles
 survenues depuis sont signalées. Si la dernière lecture d'une MR fusionnée échoue, la fusion part
@@ -145,6 +174,12 @@ lecture la confirme dans les 24 heures qui suivent sa sortie de la liste ; au-de
 sans message.
 
 ## Mettre à jour
+
+La version 0.6.0 garde le format d'état 4 et ajoute le réglage « Exclure les dépôts archivés ». Un
+périmètre enregistré par la 0.5.0, qui ne dit rien du réglage, l'active : les MR des dépôts archivés
+disparaissent au premier scan, sans alerte, et leurs alertes en attente sont abandonnées. La 0.5.0 lit
+encore cet état mais ne connaît pas le réglage : y revenir suit de nouveau les dépôts archivés et peut
+signaler ce qui a changé dans leurs MR pendant qu'elles étaient cachées.
 
 La version 0.5.0 convertit l'état de la 0.4.0 au format 4 à son premier scan. Les alertes en attente
 sont gardées et partent avec leur formulation d'origine ; le suivi de tes MR continue sans nouveau
@@ -163,6 +198,8 @@ et laisse de côté les alertes en attente.
 plugin/bin/gitlab-mr-watch scan --host <hôte> --dry-run   # n'envoie et n'enregistre rien
 plugin/bin/gitlab-mr-watch scan --host <hôte> --dry-run \
   --scope='{"projects":[{"path":"groupe/projet","everyone":true}],"pins":["groupe/autre!12"]}'
+plugin/bin/gitlab-mr-watch scan --host <hôte> --dry-run \
+  --scope='{"excludeArchived":false}'                # inclut les dépôts archivés
 plugin/bin/gitlab-mr-watch bots
 
 cargo test --locked

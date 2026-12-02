@@ -70,8 +70,9 @@ struct ScanArgs {
     bot_id: Option<BotId>,
     /// What to follow, as a JSON object of `projects`, each with a `path` such as
     /// `group/project` and optionally `everyone` and a `label`, and of `pins` such as
-    /// `group/project!12`. Without projects, the user's own merge requests and review requests
-    /// are followed wherever they are
+    /// `group/project!12`, and `excludeArchived`. Without projects, the user's own merge requests
+    /// and review requests are followed wherever they are. Unless `excludeArchived` is false,
+    /// merge requests of archived projects are left out
     #[arg(long)]
     scope: Option<Scope>,
     /// Show what would be sent; record and send nothing

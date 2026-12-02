@@ -13,24 +13,41 @@ use crate::domain::{
     OpenMr, Pin, PinnedMr, Pipeline, ProjectId, ProjectPath, Reviewer, User, UserId,
 };
 use crate::process::{self, RunError, Runner};
+use crate::scope::Archived;
 use crate::timestamp::Timestamp;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the watcher reads from GitLab.
+///
+/// The listings across projects leave out those of archived projects exactly when `archived`
+/// says so, whatever the default of the instance. The others hold them all: whether a project
+/// is archived is then asked with [`GitLab::project_archived`].
 pub(crate) trait GitLab: Sync {
     fn current_user(&self) -> Result<User, GitLabError>;
-    fn authored_open(&self, author: UserId) -> Result<Vec<OpenMr>, GitLabError>;
-    fn review_requested_open(&self, reviewer: UserId) -> Result<Vec<OpenMr>, GitLabError>;
+    fn authored_open(&self, author: UserId, archived: Archived)
+    -> Result<Vec<OpenMr>, GitLabError>;
+    fn review_requested_open(
+        &self,
+        reviewer: UserId,
+        archived: Archived,
+    ) -> Result<Vec<OpenMr>, GitLabError>;
     /// The hundred updated last, at most, starting with the latest update.
-    fn merged_updated_last(&self, author: UserId) -> Result<Vec<MergedMr>, GitLabError>;
+    fn merged_updated_last(
+        &self,
+        author: UserId,
+        archived: Archived,
+    ) -> Result<Vec<MergedMr>, GitLabError>;
     /// All those updated at `from` or later.
     fn merged_updated_from(
         &self,
         author: UserId,
         from: Timestamp,
+        archived: Archived,
     ) -> Result<Vec<MergedMr>, GitLabError>;
     fn project_id(&self, path: &ProjectPath) -> Result<ProjectId, GitLabError>;
+    /// Whether `project` is archived; an answer that does not say is an error, not a no.
+    fn project_archived(&self, project: ProjectId) -> Result<bool, GitLabError>;
     /// The open merge requests of everyone in `project`, with `label` when one is given.
     fn project_open(
         &self,
@@ -62,6 +79,8 @@ pub(crate) enum GitLabError {
     },
     #[error("GitLab answered `{endpoint}` with another merge request")]
     Mismatch { endpoint: String },
+    #[error("GitLab did not tell whether the project of `{endpoint}` is archived")]
+    Untold { endpoint: String },
 }
 
 /// [`GitLab`] over the `glab` executable and the account it is signed in with.
@@ -152,17 +171,30 @@ impl GitLab for GlabClient {
         self.one("user".to_owned())
     }
 
-    fn authored_open(&self, author: UserId) -> Result<Vec<OpenMr>, GitLabError> {
-        self.open(open_merge_requests("author_id", author))
+    fn authored_open(
+        &self,
+        author: UserId,
+        archived: Archived,
+    ) -> Result<Vec<OpenMr>, GitLabError> {
+        self.open(open_merge_requests("author_id", author, archived))
     }
 
-    fn review_requested_open(&self, reviewer: UserId) -> Result<Vec<OpenMr>, GitLabError> {
-        self.open(open_merge_requests("reviewer_id", reviewer))
+    fn review_requested_open(
+        &self,
+        reviewer: UserId,
+        archived: Archived,
+    ) -> Result<Vec<OpenMr>, GitLabError> {
+        self.open(open_merge_requests("reviewer_id", reviewer, archived))
     }
 
-    fn merged_updated_last(&self, author: UserId) -> Result<Vec<MergedMr>, GitLabError> {
+    fn merged_updated_last(
+        &self,
+        author: UserId,
+        archived: Archived,
+    ) -> Result<Vec<MergedMr>, GitLabError> {
         self.one(merged_merge_requests(
             author,
+            archived,
             "per_page=100&order_by=updated_at&sort=desc",
         ))
         .map(|listed| self.merged(listed))
@@ -172,11 +204,13 @@ impl GitLab for GlabClient {
         &self,
         author: UserId,
         from: Timestamp,
+        archived: Archived,
     ) -> Result<Vec<MergedMr>, GitLabError> {
         let from = from.to_string().replace(':', "%3A");
         // Creation never changes, so a merge during the reading can only repeat an element.
         self.all(merged_merge_requests(
             author,
+            archived,
             &format!("updated_after={from}&per_page=100&order_by=created_at&sort=asc"),
         ))
         .map(|listed| self.merged(listed))
@@ -185,6 +219,13 @@ impl GitLab for GlabClient {
     fn project_id(&self, path: &ProjectPath) -> Result<ProjectId, GitLabError> {
         self.one::<IdDto<ProjectId>>(format!("projects/{}", path.encoded()))
             .map(|project| project.id)
+    }
+
+    fn project_archived(&self, project: ProjectId) -> Result<bool, GitLabError> {
+        let endpoint = format!("projects/{project}");
+        self.one::<ArchivedDto>(endpoint.clone())?
+            .archived
+            .ok_or(GitLabError::Untold { endpoint })
     }
 
     fn project_open(
@@ -247,15 +288,25 @@ impl GitLab for GlabClient {
 // Endpoints hold only literals, numeric ids and what the person typed, checked and encoded: GitLab
 // text never reaches an argument.
 
-fn open_merge_requests(filter: &str, user: UserId) -> String {
+fn open_merge_requests(filter: &str, user: UserId, archived: Archived) -> String {
+    let non_archived = non_archived(archived);
     // A stable ascending order keeps pages from shifting when a merge request is created.
     format!(
-        "merge_requests?scope=all&state=opened&{filter}={user}&per_page=100&order_by=created_at&sort=asc"
+        "merge_requests?scope=all&state=opened&{filter}={user}&{non_archived}&per_page=100&order_by=created_at&sort=asc"
     )
 }
 
-fn merged_merge_requests(author: UserId, rest: &str) -> String {
-    format!("merge_requests?scope=all&state=merged&author_id={author}&{rest}")
+fn merged_merge_requests(author: UserId, archived: Archived, rest: &str) -> String {
+    let non_archived = non_archived(archived);
+    format!("merge_requests?scope=all&state=merged&author_id={author}&{non_archived}&{rest}")
+}
+
+/// Always said, since the default differs between instances and endpoints.
+fn non_archived(archived: Archived) -> &'static str {
+    match archived {
+        Archived::Excluded => "non_archived=true",
+        Archived::Included => "non_archived=false",
+    }
 }
 
 fn merge_request(mr: &MrRef) -> String {
@@ -288,6 +339,12 @@ struct UserDto {
 #[derive(Deserialize)]
 struct IdDto<T> {
     id: T,
+}
+
+#[derive(Deserialize)]
+struct ArchivedDto {
+    #[serde(default)]
+    archived: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -642,6 +699,36 @@ mod tests {
         assert_eq!(changes, [true, false, false]);
         assert_eq!(read[1].progress, crate::domain::ReviewProgress::Awaiting);
         assert_eq!(read[0].progress, crate::domain::ReviewProgress::Submitted);
+    }
+
+    #[test]
+    fn listings_across_projects_always_say_whether_archived_ones_count() {
+        let user = UserId(1);
+        let from = "2001-09-09T01:46:40Z".parse::<Timestamp>().unwrap();
+        for (archived, said) in [
+            (Archived::Excluded, "&non_archived=true&"),
+            (Archived::Included, "&non_archived=false&"),
+        ] {
+            for endpoint in [
+                open_merge_requests("author_id", user, archived),
+                open_merge_requests("reviewer_id", user, archived),
+                merged_merge_requests(user, archived, "per_page=100"),
+                merged_merge_requests(user, archived, &from.to_string()),
+            ] {
+                assert_eq!(endpoint.matches("non_archived").count(), 1, "{endpoint}");
+                assert!(endpoint.contains(said), "{endpoint}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_answer_that_says_archived_or_not_tells() {
+        let read = |body: &str| serde_json::from_str::<ArchivedDto>(body).map(|dto| dto.archived);
+        assert_eq!(read(r#"{"id":3,"archived":true}"#).unwrap(), Some(true));
+        assert_eq!(read(r#"{"id":3,"archived":false}"#).unwrap(), Some(false));
+        assert_eq!(read(r#"{"id":3}"#).unwrap(), None);
+        assert_eq!(read(r#"{"id":3,"archived":null}"#).unwrap(), None);
+        assert!(read(r#"{"id":3,"archived":"false"}"#).is_err());
     }
 
     #[test]
