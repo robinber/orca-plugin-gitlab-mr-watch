@@ -186,22 +186,16 @@ sans message.
 
 ## Mettre à jour
 
+La version 0.7.0 reprend tel quel l'état écrit par la 0.5.0 ou la 0.6.0 : les alertes en attente sont
+gardées et le suivi continue sans nouveau relevé. Elle ne lit plus l'état d'une version plus ancienne :
+le scan échoue en le disant, sans modifier l'état ni rien envoyer. Déplace alors le dossier d'état : le
+scan suivant refait un premier relevé, sans alerte, et laisse de côté les alertes qui attendaient.
+
 La version 0.6.0 garde le format d'état 4 et ajoute le réglage « Exclure les dépôts archivés ». Un
 périmètre enregistré par la 0.5.0, qui ne dit rien du réglage, l'active : les MR des dépôts archivés
 disparaissent au premier scan, sans alerte, et leurs alertes en attente sont abandonnées. La 0.5.0 lit
 encore cet état mais ne connaît pas le réglage : y revenir suit de nouveau les dépôts archivés et peut
 signaler ce qui a changé dans leurs MR pendant qu'elles étaient cachées.
-
-La version 0.5.0 convertit l'état de la 0.4.0 au format 4 à son premier scan. Les alertes en attente
-sont gardées et partent avec leur formulation d'origine ; le suivi de tes MR continue sans nouveau
-relevé. Les conflits, discussions bloquantes et demandes de changements déjà présents restent
-silencieux. La 0.4.0 refuse de
-lire le format 4, sans le modifier : pour y revenir, déplace le dossier d'état.
-
-La version 0.4.0 convertit l'état de la 0.3.0 au format 3 à son premier scan. Les alertes en attente
-sont gardées ; les approbations et fusions antérieures restent silencieuses. La 0.3.0 refuse de lire le
-format 3, sans le modifier : pour y revenir, déplace le dossier d'état, ce qui refait un premier relevé
-et laisse de côté les alertes en attente.
 
 ## Tester
 
