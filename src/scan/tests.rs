@@ -669,6 +669,30 @@ fn an_attempt_of_unknown_outcome_waits_until_orca_can_tell() {
 }
 
 #[test]
+fn an_attempt_worded_otherwise_is_looked_up_and_sent_anew_only_if_it_did_not_land() {
+    let reworded = |landed: bool| {
+        let (bench, request_id) = after_refused_attempt();
+        // As a version that worded its messages otherwise left it.
+        let mut saved: serde_json::Value = serde_json::from_slice(&bench.saved()).unwrap();
+        saved["state"]["outbox"][0]["attempt"]["subject"] = "GitLab MR !10 : du nouveau".into();
+        let path = bench.dir.path().join("gitlab.example/1/state.json");
+        std::fs::write(path, saved.to_string()).unwrap();
+        let orca = FakeOrca {
+            landed: BTreeSet::from_iter(landed.then_some(request_id)),
+            ..available()
+        };
+        let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+        assert_eq!((report.status, report.pending), (Status::Ok, 0));
+        (request_id, orca.take_sent())
+    };
+    assert_eq!(reworded(true).1, [], "it landed");
+    let (request_id, sent) = reworded(false);
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0].request_id, request_id);
+    assert!(sent[0].subject.ends_with("MR !10 : 1 nouveau commentaire"));
+}
+
+#[test]
 fn approvals_and_merges_go_the_way_of_other_news_once() {
     let mut bench = Bench::after_baseline();
     bench.gitlab.approve(10, 5, 60);
@@ -804,20 +828,7 @@ fn a_failed_first_listing_of_merges_makes_the_next_one_the_first() {
     }
 }
 
-const FIXTURE: &str = include_str!("../../tests/fixtures/state-v1.json");
-
-/// A state version 0.1.0 left: MR 10 and 20 attempted, then one more comment on MR 10.
-fn upgrading() -> Bench {
-    upgrading_from(
-        FIXTURE,
-        FakeGitLab {
-            authored: vec![(open(10, 1), vec![note(100), note(101)], Some(failed(7)))],
-            reviews: vec![(open(20, 5), ReviewProgress::Awaiting)],
-            ..FakeGitLab::default()
-        },
-    )
-}
-
+/// A bench whose state is `state`, as an earlier version left it.
 fn upgrading_from(state: &str, gitlab: FakeGitLab) -> Bench {
     let bench = Bench {
         dir: tempfile::tempdir().unwrap(),
@@ -830,185 +841,6 @@ fn upgrading_from(state: &str, gitlab: FakeGitLab) -> Bench {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("state.json"), state).unwrap();
     bench
-}
-
-const FORMAT_2: &str = include_str!("../../tests/fixtures/state-v2.json");
-
-/// A state version 0.3.0 left: one comment on MR 10 sent without an answer, another one and a
-/// review of MR 20 waiting, and MR 11 gone from the open ones. GitLab has approvals and merges
-/// that version did not read.
-fn upgrading_from_format_2() -> Bench {
-    let mut gitlab = FakeGitLab {
-        authored: vec![(
-            open(10, 1),
-            vec![note(100), note(101), note(102)],
-            Some(Pipeline {
-                status: "success".into(),
-                ..failed(7)
-            }),
-        )],
-        reviews: vec![(open(20, 5), ReviewProgress::Awaiting)],
-        merged: vec![merged(1, 10), merged(2, 20), merged(3, 30), merged(11, 40)],
-        past: [1, 2, 3, 11]
-            .map(|id| (open(id, 1), Vec::new(), None))
-            .into(),
-        ..FakeGitLab::default()
-    };
-    gitlab.approve(10, 5, 45);
-    gitlab.approve(11, 5, 35);
-    upgrading_from(FORMAT_2, gitlab)
-}
-
-#[test]
-fn a_state_of_format_2_keeps_its_alerts_and_brings_no_history() {
-    let mut bench = upgrading_from_format_2();
-    let orca = available();
-    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
-    assert!(!report.baseline);
-    assert_eq!((report.status, report.pending), (Status::Ok, 0));
-    let sent = orca.take_sent();
-    let subjects: Vec<_> = sent.iter().map(|mail| mail.subject.as_str()).collect();
-    assert_eq!(
-        subjects,
-        [
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
-            "GitLab projet 4 MR !20 : demande de review",
-        ]
-    );
-    assert_eq!(
-        sent[0].request_id,
-        fixture_request(10),
-        "sent again as it was"
-    );
-    assert!(sent[1].body.contains("Notes : 102\n"));
-    assert!(bench.saved().starts_with(b"{\"version\":4,"));
-
-    // Activity on what merged before the upgrade does not make it news.
-    for merged in &mut bench.gitlab.merged {
-        merged.updated_at = at(500);
-    }
-    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
-
-    bench.gitlab.approve(10, 6, 510);
-    bench.gitlab.merge(10, 520);
-    bench.scan(&orca, Some(BOT_A), Mode::Live);
-    let sent = orca.take_sent();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0].subject,
-        "GitLab projet 3 MR !10 : 1 nouvelle approbation, fusionnée"
-    );
-    assert!(sent[0].body.contains("Comptes qui ont approuvé : 6\n"));
-}
-
-#[test]
-fn a_state_of_format_2_waits_for_its_bot_and_survives_a_dry_run() {
-    let bench = upgrading_from_format_2();
-    let orca = available();
-    let report = bench.scan(&orca, Some(BOT_A), Mode::DryRun);
-    assert_eq!(report.alerts.len(), 3);
-    assert_eq!(bench.saved(), FORMAT_2.as_bytes());
-
-    assert_eq!(bench.scan(&orca, None, Mode::Live).pending, 3);
-    let landed = FakeOrca {
-        landed: [fixture_request(10)].into(),
-        ..available()
-    };
-    bench.scan(&landed, Some(BOT_B), Mode::Live);
-    assert_eq!(
-        landed.take_sent().len(),
-        2,
-        "the one that landed is not repeated"
-    );
-}
-
-fn fixture_request(iid: u64) -> Uuid {
-    format!("aaaaaaaa-0000-4000-8000-0000000000{iid}")
-        .parse()
-        .unwrap()
-}
-
-#[test]
-fn alerts_of_the_previous_format_are_sent_in_the_new_one() {
-    let bench = upgrading();
-    let orca = available();
-    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
-    assert!(!report.baseline);
-    assert_eq!((report.status, report.pending), (Status::Ok, 0));
-    let sent = orca.take_sent();
-    let subjects: Vec<_> = sent.iter().map(|mail| mail.subject.as_str()).collect();
-    assert_eq!(
-        subjects,
-        [
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire, pipeline 7 en échec",
-            "GitLab projet 4 MR !20 : demande de review",
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
-        ]
-    );
-    assert!(
-        sent[0]
-            .body
-            .contains("Lien : https://gitlab.example/g/p/-/merge_requests/10\n")
-    );
-    for mail in &sent {
-        assert_ne!(mail.request_id, fixture_request(10));
-        assert_ne!(mail.request_id, fixture_request(20));
-        for text in [&mail.subject, &mail.body] {
-            assert!(!text.to_lowercase().contains("marqueur"), "{text}");
-        }
-    }
-    let saved = String::from_utf8(bench.saved()).unwrap();
-    assert!(!saved.to_lowercase().contains("marqueur"), "{saved}");
-}
-
-#[test]
-fn attempts_of_the_previous_format_that_landed_are_not_repeated() {
-    let bench = upgrading();
-    let orca = FakeOrca {
-        landed: [fixture_request(10)].into(),
-        ..available()
-    };
-    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
-    assert_eq!(report.pending, 0);
-    let subjects: Vec<_> = orca
-        .take_sent()
-        .into_iter()
-        .map(|mail| mail.subject)
-        .collect();
-    assert_eq!(
-        subjects,
-        [
-            "GitLab projet 4 MR !20 : demande de review",
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
-        ]
-    );
-}
-
-#[test]
-fn a_state_of_the_previous_format_keeps_its_attempts_while_no_bot_can_take_them() {
-    let bench = upgrading();
-    assert_eq!(bench.scan(&available(), None, Mode::Live).pending, 3);
-    let orca = FakeOrca {
-        landed: [fixture_request(10), fixture_request(20)].into(),
-        ..available()
-    };
-    bench.scan(&orca, Some(BOT_A), Mode::Live);
-    assert_eq!(orca.take_sent().len(), 1, "the request ids were kept");
-}
-
-#[test]
-fn a_dry_run_leaves_a_state_of_the_previous_format_as_it_is() {
-    let bench = upgrading();
-    let orca = available();
-    let report = bench.scan(&orca, Some(BOT_A), Mode::DryRun);
-    assert_eq!(report.alerts.len(), 3);
-    for alert in &report.alerts {
-        let message = alert.message.as_ref().unwrap();
-        assert!(!message.body.to_lowercase().contains("marqueur"));
-    }
-    assert_eq!(bench.saved(), FIXTURE.as_bytes());
-    assert_eq!(orca.attempted_ids().len(), 0);
 }
 
 #[test]
@@ -1171,7 +1003,7 @@ fn another_account_has_its_own_baseline() {
             username: "other".into(),
         },
     );
-    assert_eq!(other.load(&host()).unwrap(), None);
+    assert_eq!(other.load().unwrap(), None);
 }
 
 #[test]

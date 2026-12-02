@@ -586,82 +586,6 @@ fn unreadable_approvals_and_merges_are_partial_and_come_later() {
 }
 
 #[test]
-fn a_state_of_format_2_is_kept_by_a_dry_run_then_upgraded() {
-    let bench = Bench::new();
-    bench.notes(&[100, 101, 102]);
-    bench.approvals(10, &[6]);
-    bench.merged_before(&[merged_mr(11)]);
-    bench.merged(HOUR_BEFORE_MERGE, &[merged_mr(11)]);
-    let folder = bench.path("state/gitlab.example/1");
-    fs::create_dir_all(&folder).unwrap();
-    let previous = include_str!("fixtures/state-v2.json");
-    fs::write(folder.join("state.json"), previous).unwrap();
-
-    let (_, preview) = bench.scan(&["--bot-id", "bot-a", "--dry-run"]);
-    assert_eq!(preview["alerts"].as_array().unwrap().len(), 3);
-    assert_eq!(bench.read("state/gitlab.example/1/state.json"), previous);
-
-    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
-    assert_eq!((code, &report["pending"]), (0, &json!(0)), "{report}");
-    let sent = bench.read("sent.log");
-    assert_eq!(sent.matches("<fin>").count(), 3);
-    assert!(sent.contains("aaaaaaaa-0000-4000-8000-000000000010"));
-    assert!(!sent.contains("approbation") && !sent.contains("fusionnée"));
-    assert!(
-        !bench.path("lookups.log").exists(),
-        "its wording is unchanged"
-    );
-    let state: Value =
-        serde_json::from_str(&bench.read("state/gitlab.example/1/state.json")).unwrap();
-    assert_eq!(state["version"], json!(4));
-
-    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
-    assert_eq!((code, &report["alerts"]), (0, &json!([])), "no history");
-}
-
-#[test]
-fn messages_of_the_previous_format_are_looked_up_then_rewritten() {
-    let bench = Bench::new();
-    bench.notes(&[100, 101]);
-    let folder = bench.path("state/gitlab.example/1");
-    fs::create_dir_all(&folder).unwrap();
-    let previous = include_str!("fixtures/state-v1.json");
-    fs::write(folder.join("state.json"), previous).unwrap();
-    fs::write(
-        bench.path("landed"),
-        "aaaaaaaa-0000-4000-8000-000000000020\n",
-    )
-    .unwrap();
-
-    let (_, preview) = bench.scan(&["--bot-id", "bot-a", "--dry-run"]);
-    assert_eq!(preview["alerts"].as_array().unwrap().len(), 3);
-    assert_no_free_text(&preview.to_string());
-    assert_eq!(bench.read("state/gitlab.example/1/state.json"), previous);
-
-    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
-    assert_eq!((code, &report["pending"]), (0, &json!(0)), "{report}");
-    let sent = bench.read("sent.log");
-    assert_no_free_text(&sent);
-    let subjects: Vec<&str> = sent.lines().filter(|line| line.contains(" MR !")).collect();
-    assert_eq!(
-        subjects,
-        [
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire, pipeline 7 en échec",
-            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
-        ]
-    );
-    let lookups = bench.read("lookups.log");
-    assert_eq!(
-        lookups.lines().collect::<Vec<_>>(),
-        [
-            "orchestration request-show --environment local --request aaaaaaaa-0000-4000-8000-000000000010 --json",
-            "orchestration request-show --environment local --request aaaaaaaa-0000-4000-8000-000000000020 --json",
-        ]
-    );
-    assert_no_free_text(&bench.read("state/gitlab.example/1/state.json"));
-}
-
-#[test]
 fn a_refused_send_exits_partial_and_is_retried_identically() {
     let bench = Bench::new();
     bench.scan(&[]);
@@ -1101,39 +1025,170 @@ fn a_scope_that_is_not_valid_is_refused_before_any_reading() {
 }
 
 #[test]
-fn a_state_of_format_3_is_kept_by_a_dry_run_then_upgraded_with_its_alerts() {
+fn a_state_of_an_older_format_is_refused_untouched_and_nothing_is_sent() {
     let bench = Bench::new();
-    bench.notes(&[100, 101, 102]);
-    bench.approvals(10, &[6]);
     let folder = bench.path("state/gitlab.example/1");
     fs::create_dir_all(&folder).unwrap();
-    bench.merged(HOUR_BEFORE_MERGE, &[merged_mr(5)]);
-    let previous = include_str!("fixtures/state-v3.json");
-    fs::write(folder.join("state.json"), previous).unwrap();
+    for version in 1..=3 {
+        // Only the version is read: a review request waiting for its bot stays unread.
+        let previous = json!({"version": version, "state": {
+            "authored": {"yes": {"highest_id": 10, "mrs": {}}},
+            "reviews": {"yes": {}},
+            "outbox": [{"alert": {
+                "mr": {"id": 20, "iid": 20, "project_id": 3,
+                       "link": {"scheme": "https", "project": "g/p"}},
+                "news": {"review_request": "first", "comments": {"total": 0, "notes": []},
+                         "failed_pipeline": null}
+            }, "attempt": null}]
+        }})
+        .to_string();
+        fs::write(folder.join("state.json"), &previous).unwrap();
+        for extra in [
+            &["--bot-id", "bot-a", "--dry-run"][..],
+            &["--bot-id", "bot-a"],
+        ] {
+            let (code, report) = bench.scan(extra);
+            assert_eq!((code, &report["status"]), (1, &json!("failed")), "{report}");
+            let error = report["errors"][0].as_str().unwrap();
+            let expected = format!(
+                "uses format {version}, this version reads format 4; \
+                 move it away to start from a new baseline"
+            );
+            assert!(error.ends_with(&expected), "{error}");
+            assert_eq!(bench.read("state/gitlab.example/1/state.json"), previous);
+        }
+    }
+    assert!(!bench.path("last-send.argv").exists());
+    assert!(!bench.path("lookups.log").exists());
+}
 
-    let (_, preview) = bench.scan(&["--bot-id", "bot-a", "--dry-run"]);
-    assert_eq!(preview["alerts"].as_array().unwrap().len(), 2);
-    assert_eq!(preview["baseline"], json!(false));
-    assert_eq!(bench.read("state/gitlab.example/1/state.json"), previous);
+/// Written by version 0.5.0 under [`SCOPE`]: see [`Bench::left_by_0_5_0`].
+const LEFT_BY_0_5_0: &str = include_str!("fixtures/state-0.5.0.json");
 
-    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
+impl Bench {
+    /// GitLab as version 0.5.0 last read it, and the state it left: merge request 20 asks for a
+    /// review in `g/p`, 11 merged before the first scan, a comment on 10 was handed to bot A,
+    /// which refused it, and one on 30 waits for a bot. Merge request 8, with no project, came
+    /// from a state of 0.4.0.
+    fn left_by_0_5_0() -> Self {
+        let bench = Self::with_scope();
+        bench.notes(&[101]);
+        bench.followed_notes(&[300]);
+        bench.merged_before(&[merged_mr(11)]);
+        bench.merged(HOUR_BEFORE_MERGE, &[merged_mr(11)]);
+        bench.answer(
+            &listing("reviewer_id"),
+            &others_mr(20, 3, "g/p").to_string(),
+        );
+        bench.answer(
+            "projects/3/merge_requests/20",
+            &detail(5, "opened").to_string(),
+        );
+        bench.answer(
+            &reviewers_endpoint(3, 20),
+            r#"{"user":{"id":1,"username":"me"},"state":"unreviewed"}"#,
+        );
+        bench.answer(
+            "projects/3/merge_requests/20/approvals",
+            r#"{"approved_by":[]}"#,
+        );
+        bench.answer(
+            "projects/3/merge_requests/20/notes?per_page=100&order_by=created_at&sort=asc",
+            "",
+        );
+        let folder = bench.path("state/gitlab.example/1");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("state.json"), LEFT_BY_0_5_0).unwrap();
+        bench
+    }
+}
+
+/// The request id of the handoff 0.5.0 attempted.
+fn attempted_by_0_5_0() -> String {
+    let state: Value = serde_json::from_str(LEFT_BY_0_5_0).unwrap();
+    let request_id = &state["state"]["outbox"][0]["attempt"]["request_id"];
+    request_id.as_str().unwrap().to_owned()
+}
+
+fn subjects(sent: &str) -> Vec<&str> {
+    sent.lines().filter(|line| line.contains(" MR !")).collect()
+}
+
+#[test]
+fn a_state_left_by_0_5_0_survives_a_dry_run_then_is_taken_up_without_history() {
+    let bench = Bench::left_by_0_5_0();
+    let state = "state/gitlab.example/1/state.json";
+    let (code, preview) = bench.scan(&["--bot-id", "bot-a", "--dry-run", SCOPE]);
+    assert_eq!(
+        (code, &preview["baseline"]),
+        (0, &json!(false)),
+        "{preview}"
+    );
+    let waiting: Vec<&Value> = preview["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|alert| &alert["reference"])
+        .collect();
+    assert_eq!(waiting, [&json!("g/p!10"), &json!("g/sub/p!30")]);
+    assert_eq!(bench.read(state), LEFT_BY_0_5_0);
+    assert!(!bench.path("last-send.argv").exists());
+
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
     assert_eq!((code, &report["pending"]), (0, &json!(0)), "{report}");
     let sent = bench.read("sent.log");
-    let subjects: Vec<&str> = sent.lines().filter(|line| line.contains(" MR !")).collect();
     assert_eq!(
-        subjects,
+        subjects(&sent),
         [
-            "GitLab projet 3 MR !10 : 2 nouveaux commentaires, pipeline 7 en échec",
-            "GitLab projet 4 MR !20 : demande de review",
+            "GitLab projet 3 MR !10 : 1 nouveau commentaire",
+            "GitLab projet 7 MR !30 : 1 nouveau commentaire",
         ],
-        "a comment written since joins the alert that waited, a known approval does not"
+        "what 0.5.0 knew stays known"
     );
-    assert!(sent.contains("Notes : 101, 102\n"));
-    assert_eq!(sent.matches("ouverte ou doit relire.\n").count(), 2);
-    let state: Value =
-        serde_json::from_str(&bench.read("state/gitlab.example/1/state.json")).unwrap();
-    assert_eq!(state["version"], json!(4));
+    let attempted = attempted_by_0_5_0();
+    assert!(sent.lines().any(|line| line == attempted), "{sent}");
+    assert!(
+        !bench.path("lookups.log").exists(),
+        "its wording is unchanged"
+    );
+    let saved: Value = serde_json::from_str(&bench.read(state)).unwrap();
+    assert_eq!(
+        (&saved["version"], &saved["state"]["outbox"]),
+        (&json!(4), &json!([]))
+    );
 
-    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
     assert_eq!((code, &report["alerts"]), (0, &json!([])), "no history");
+}
+
+#[test]
+fn an_attempt_keeps_its_request_id_without_a_bot_and_orca_is_asked_about_it_for_another() {
+    let bench = Bench::left_by_0_5_0();
+    bench.bots(&json!([
+        {"id": "bot-a", "name": "A", "paused": false},
+        {"id": "bot-b", "name": "B", "paused": false}
+    ]));
+    let attempted = attempted_by_0_5_0();
+    let (code, report) = bench.scan(&[SCOPE]);
+    assert_eq!((code, &report["pending"]), (3, &json!(2)), "{report}");
+    assert!(
+        bench
+            .read("state/gitlab.example/1/state.json")
+            .contains(&attempted)
+    );
+
+    fs::write(bench.path("landed"), format!("{attempted}\n")).unwrap();
+    let (code, report) = bench.scan(&["--bot-id", "bot-b", SCOPE]);
+    assert_eq!((code, &report["pending"]), (0, &json!(0)), "{report}");
+    assert_eq!(
+        bench.read("lookups.log"),
+        format!("orchestration request-show --environment local --request {attempted} --json\n")
+    );
+    let sent = bench.read("sent.log");
+    assert_eq!(
+        subjects(&sent),
+        ["GitLab projet 7 MR !30 : 1 nouveau commentaire"],
+        "the one that landed is not sent again"
+    );
+    assert!(sent.lines().any(|line| line == "bot:bot-b"), "{sent}");
 }

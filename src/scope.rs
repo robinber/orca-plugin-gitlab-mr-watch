@@ -118,7 +118,7 @@ pub(crate) enum Reach {
 }
 
 impl Default for Reach {
-    /// What every version before projects could be named followed.
+    /// Wherever they are, as long as no project is named.
     fn default() -> Self {
         Self::Everywhere
     }

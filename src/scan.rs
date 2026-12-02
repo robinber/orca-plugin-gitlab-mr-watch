@@ -71,7 +71,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         };
         let me = self.gitlab.current_user().map_err(ScanError::Identity)?;
         let store = Store::new(self.state_dir, self.host, &me);
-        let mut state = store.load(self.host)?.unwrap_or_default();
+        let mut state = store.load()?.unwrap_or_default();
 
         let mut errors = Vec::new();
         let coverage = self.resolve(&mut state, &mut errors);

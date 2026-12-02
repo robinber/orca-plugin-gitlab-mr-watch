@@ -13,9 +13,6 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{Host, User};
 use crate::watch::WatchState;
 
-mod v1;
-mod v3;
-
 const FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
@@ -37,7 +34,8 @@ pub(crate) enum StoreError {
         source: serde_json::Error,
     },
     #[error(
-        "the scan state {} uses format {found}, this version reads format {FORMAT_VERSION}",
+        "the scan state {} uses format {found}, this version reads format {FORMAT_VERSION}; \
+         move it away to start from a new baseline",
         .path.display()
     )]
     Format { path: PathBuf, found: u32 },
@@ -98,24 +96,20 @@ impl Store {
         }
     }
 
-    /// The saved state, or `None` before the first scan. Older formats are converted in memory.
-    pub(crate) fn load(&self, host: &Host) -> Result<Option<WatchState>, StoreError> {
+    /// The saved state, or `None` before the first scan. A state of another format is refused
+    /// and left as it is.
+    pub(crate) fn load(&self) -> Result<Option<WatchState>, StoreError> {
         let path = self.path();
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(io_error("read", &path)(source)),
         };
-        // The version is read first, so a newer layout is not reported as damage.
-        let state = match self.parse::<IgnoredAny>(&bytes)?.version {
-            FORMAT_VERSION => self.parse::<WatchState>(&bytes)?.state,
-            v3::FORMAT_VERSION | v3::FORMAT_WITHOUT_APPROVALS => {
-                self.parse::<v3::State>(&bytes)?.state.upgrade()
-            }
-            v1::FORMAT_VERSION => self.parse::<v1::State>(&bytes)?.state.upgrade(host),
-            found => return Err(StoreError::Format { path, found }),
-        };
-        Ok(Some(state))
+        // The version is read first, so another layout is not reported as damage.
+        match self.parse::<IgnoredAny>(&bytes)?.version {
+            FORMAT_VERSION => Ok(Some(self.parse::<WatchState>(&bytes)?.state)),
+            found => Err(StoreError::Format { path, found }),
+        }
     }
 
     fn parse<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<Envelope<T>, StoreError> {
@@ -198,11 +192,8 @@ mod tests {
             id: UserId(7),
             username: "me".into(),
         };
-        Store::new(dir, &host(), &user)
-    }
-
-    fn host() -> Host {
-        "gitlab.example:8443".parse().unwrap()
+        let host: Host = "gitlab.example:8443".parse().unwrap();
+        Store::new(dir, &host, &user)
     }
 
     #[test]
@@ -210,7 +201,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("state");
         let store = store(&root);
-        assert_eq!(store.load(&host()).unwrap(), None);
+        assert_eq!(store.load().unwrap(), None);
         let lock = lock(&root).unwrap().unwrap();
         let mut state = WatchState::default();
         state.observe(
@@ -223,7 +214,7 @@ mod tests {
             1,
         );
         store.save(&lock, &state).unwrap();
-        assert_eq!(store.load(&host()).unwrap(), Some(state));
+        assert_eq!(store.load().unwrap(), Some(state));
         let file = root.join("gitlab.example_8443/7/state.json");
         assert_eq!(
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -237,20 +228,27 @@ mod tests {
     }
 
     #[test]
-    fn damaged_and_newer_states_are_refused_rather_than_restarted() {
+    fn damaged_older_and_newer_states_are_refused_rather_than_restarted() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         fs::create_dir_all(&store.folder).unwrap();
         fs::write(store.path(), "{\"version\":4,\"state\":{").unwrap();
-        assert!(matches!(
-            store.load(&host()),
-            Err(StoreError::Damaged { .. })
-        ));
-        fs::write(store.path(), "{\"version\":5,\"state\":{\"other\":1}}").unwrap();
-        assert!(matches!(
-            store.load(&host()),
-            Err(StoreError::Format { found: 5, .. })
-        ));
+        assert!(matches!(store.load(), Err(StoreError::Damaged { .. })));
+        for version in [1, 2, 3, 5] {
+            let text = format!("{{\"version\":{version},\"state\":{{\"other\":1}}}}");
+            fs::write(store.path(), &text).unwrap();
+            let error = store.load().unwrap_err();
+            assert!(
+                matches!(error, StoreError::Format { found, .. } if found == version),
+                "{version}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("move it away to start from a new baseline"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

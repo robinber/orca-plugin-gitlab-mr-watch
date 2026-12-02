@@ -145,31 +145,25 @@ pub(crate) enum Source {
     Pin,
 }
 
-/// State format 3 watched only the user's own merge requests.
+/// What brings a merge request of the user's that the watch did not know yet.
 fn only_mine() -> BTreeSet<Source> {
     [Source::Mine].into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WatchedMr {
-    /// Its ids and page as last listed or read. Absent from format 3.
-    #[serde(default)]
+    /// Its ids and page as last listed or read; absent from what version 0.5.0 converted from
+    /// older states.
     mr: Option<MrRef>,
-    #[serde(default = "only_mine")]
     sources: BTreeSet<Source>,
     notes: Known<BTreeSet<NoteId>>,
     pipeline: Known<Option<Pipeline>>,
-    /// When each person approved, for approvals withdrawn since too. Absent from state format 2,
-    /// hence not known.
-    #[serde(default)]
+    /// When each person approved, for approvals withdrawn since too.
     approvals: Known<BTreeMap<UserId, Option<Timestamp>>>,
-    /// Whether GitLab last confirmed a conflict. Absent from format 3, like what follows.
-    #[serde(default)]
+    /// Whether GitLab last confirmed a conflict.
     conflict: Known<bool>,
     /// Who asks for changes.
-    #[serde(default)]
     changes_requested: Known<BTreeSet<UserId>>,
-    #[serde(default)]
     state: Known<MrState>,
     /// Whether unresolved discussions block its merge. Absent from the first states of format 4.
     #[serde(default)]
@@ -191,8 +185,7 @@ pub(crate) struct ReviewState {
     /// Whether the last listing held it.
     requested: bool,
     progress: Known<ReviewProgress>,
-    /// Absent from format 3.
-    #[serde(default)]
+    /// As in [`WatchedMr`].
     mr: Option<MrRef>,
     /// Hidden, as in [`WatchedMr`].
     #[serde(default)]
@@ -269,9 +262,7 @@ impl Reading {
 pub(crate) struct Alert {
     pub(crate) mr: MrRef,
     pub(crate) news: News,
-    /// Neither opened by the user nor asking their review: they follow it. Absent from formats
-    /// before 4, which had no other kind.
-    #[serde(default)]
+    /// Neither opened by the user nor asking their review: they follow it.
     pub(crate) followed: bool,
 }
 
@@ -280,15 +271,11 @@ pub(crate) struct News {
     pub(crate) review_request: Option<ReviewRequestKind>,
     pub(crate) comments: NewComments,
     pub(crate) failed_pipeline: Option<PipelineId>,
-    /// Who approved. Absent from state format 2, like the merge.
-    #[serde(default)]
+    /// Who approved.
     pub(crate) approvals: BTreeSet<UserId>,
-    #[serde(default)]
     pub(crate) merged: bool,
-    /// Who newly asks for changes. Absent from formats before 4, like the conflict.
-    #[serde(default)]
+    /// Who newly asks for changes.
     pub(crate) changes_requested: BTreeSet<UserId>,
-    #[serde(default)]
     pub(crate) conflict: bool,
     /// Absent from the first states of format 4.
     #[serde(default)]
@@ -1032,8 +1019,8 @@ impl WatchState {
             let is_hidden = project.is_some_and(|project| archiving.holds_back(project))
                 || (entry.archived && !project.is_some_and(|project| archiving.shows(project)));
             entry.sources.retain(|source| match source {
-                // Format 3 kept no project: such a merge request stays while the user is followed
-                // everywhere, and comes back with one when it is listed.
+                // Without a project, as version 0.5.0 converted it, a merge request stays while
+                // the user is followed everywhere, and comes back with one when it is listed.
                 Source::Mine => project.map_or(coverage.personal == Reach::Everywhere, |project| {
                     coverage.personal.covers(project)
                 }),
@@ -2515,7 +2502,7 @@ mod tests {
         );
 
         let (_, plan) = see(&mut state, None, Some(vec![asked(&[200, 201, 202])]));
-        assert_eq!(planned_ids(&plan), [(20, false)], "everywhere, as in 0.4.0");
+        assert_eq!(planned_ids(&plan), [(20, false)], "everywhere, review only");
         assert_eq!(watched(&state), [] as [u64; 0]);
     }
 
@@ -2802,18 +2789,32 @@ mod tests {
         assert!(!alerts[0].followed, "the user is asked");
     }
 
-    #[test]
-    fn pinning_a_merge_request_merged_before_the_upgrade_tells_no_merge() {
-        let entry: WatchedMr = serde_json::from_value(serde_json::json!({
+    /// A merge request of the user's as version 0.5.0 converted it from an older state: without
+    /// its project, and with nothing known of its approvals, conflict or state.
+    fn without_project() -> WatchedMr {
+        serde_json::from_value(serde_json::json!({
+            "mr": null,
+            "sources": ["mine"],
             "notes": {"yes": [100]},
             "pipeline": {"yes": null},
+            "approvals": "no",
+            "conflict": "no",
+            "changes_requested": "no",
+            "state": "no",
+            "blocking_discussions": "no",
+            "present": false,
+            "archived": false,
             "last_seen_ms": NOW
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn pinning_a_merge_request_whose_state_is_not_known_tells_no_merge() {
         let mut state = WatchState {
             authored: Known::Yes(Some(MrId(10))),
             reviews: Known::Yes(BTreeMap::new()),
-            watched: [(MrId(10), entry)].into(),
+            watched: [(MrId(10), without_project())].into(),
             ..WatchState::default()
         };
         let mut scan = Scan::through(coverage(None, &[], &["g/p!10"]));
@@ -2826,28 +2827,26 @@ mod tests {
     }
 
     #[test]
-    fn a_state_of_format_3_watches_the_users_own_everywhere() {
-        let entry: WatchedMr = serde_json::from_value(serde_json::json!({
-            "notes": {"yes": [100]},
-            "pipeline": {"yes": null},
-            "last_seen_ms": NOW
-        }))
-        .unwrap();
-        assert_eq!(entry.sources, only_mine());
-        assert_eq!(entry.approvals, Known::No);
-        assert_eq!(entry.conflict, Known::No);
-        assert_eq!(entry.state, Known::No);
-        let mut state = WatchState {
+    fn a_merge_request_without_its_project_stays_while_the_user_is_followed_everywhere() {
+        let with_it = || WatchState {
             authored: Known::Yes(Some(MrId(10))),
-            watched: [(MrId(10), entry)].into(),
+            watched: [(MrId(10), without_project())].into(),
             ..WatchState::default()
         };
+        let mut named = with_it();
+        Scan::through(coverage(Some(&[3]), &[], &[])).run(&mut named);
+        assert_eq!(named.watched.len(), 0, "it may be elsewhere");
+
+        let mut state = with_it();
+        Scan::through(coverage(None, &[], &[])).run(&mut state);
+        assert_eq!(state.watched[&MrId(10)].sources, only_mine(), "not listed");
         let reading = with_detail(authored(10, &[100, 101], None), |detail| {
             detail.conflict = Some(true);
         });
         let alerts = see_authored(&mut state, vec![reading]);
         assert_eq!(comment_ids(&alerts), [101]);
         assert!(!alerts[0].news.conflict, "a first reading of the conflict");
+        assert_eq!(state.watched[&MrId(10)].mr, Some(mr(10)), "listed again");
     }
 
     /// A scan of the review requests `listed`, archived projects left out, after asking about
