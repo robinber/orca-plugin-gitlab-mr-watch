@@ -94,18 +94,33 @@ pub(crate) struct Targets {
     /// target are history.
     reviewed: Reached,
     /// Whether the last listing of the user's merge requests left out those of archived
-    /// projects: once one keeps them, those it shows for the first time are not new. Absent
-    /// before archived projects could be left out.
+    /// projects, and likewise for their merges: the first listing to keep them again is compared
+    /// with one without them. Absent before archived projects could be left out.
     #[serde(default)]
     authored_without_archived: bool,
+    #[serde(default)]
+    merged_without_archived: bool,
+    /// Projects found archived while those are excluded, until a scan shows them again: the
+    /// merges of theirs that a listing then shows were hidden.
+    #[serde(default)]
+    hidden: BTreeSet<ProjectId>,
+}
+
+/// Which listings include archived projects again after the last of their kind left them out.
+/// Those are listed a second time without them, so what only the first holds is history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reveal {
+    pub(crate) authored: bool,
+    pub(crate) reviews: bool,
+    pub(crate) merged: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Reached {
     reach: Reach,
     pins: BTreeSet<MrId>,
-    /// Whether archived projects were left out: once they are not, what they hold is history.
-    /// Absent before they could be.
+    /// Whether archived projects were left out: the first listing to include them again is
+    /// compared with one without them. Absent before they could be.
     #[serde(default)]
     without_archived: bool,
 }
@@ -453,6 +468,21 @@ impl WatchState {
             .collect()
     }
 
+    /// What the scan under `coverage` lists a second time, without archived projects.
+    pub(crate) fn reveal(&self, coverage: &Coverage) -> Reveal {
+        let is_included = coverage.archived == Archived::Included;
+        Reveal {
+            authored: is_included && self.targets.authored_without_archived,
+            reviews: is_included && self.targets.reviewed.without_archived,
+            merged: is_included && self.targets.merged_without_archived && self.merges.is_known(),
+        }
+    }
+
+    /// A merge that archiving hid: history, without a last reading.
+    fn hid(&self, archiving: &Archiving, mr: &MrRef) -> bool {
+        archiving.is_revealed(mr.id) || self.targets.hidden.contains(&mr.project_id)
+    }
+
     /// The merge requests to read a last time, given the merged ones just listed.
     pub(crate) fn merged_to_read(&self, merged: &[MergedMr]) -> Vec<MrRef> {
         match &self.merges {
@@ -662,7 +692,10 @@ impl WatchState {
         };
         let archiving = &observation.archiving;
         for mr in merged {
-            if coverage.personal.covers(mr.project_id) && !archiving.holds_back(mr.project_id) {
+            if coverage.personal.covers(mr.project_id)
+                && !archiving.holds_back(mr.project_id)
+                && !self.hid(archiving, &mr)
+            {
                 add(&mr, Some(me), None, true);
             }
         }
@@ -745,6 +778,10 @@ impl WatchState {
             ..
         } = observation;
 
+        let shown_merged: Option<BTreeSet<ProjectId>> = merged
+            .as_ref()
+            .ok()
+            .map(|listed| listed.iter().map(|merged| merged.mr.project_id).collect());
         let merged_now = self.record_merges(merged, now_ms);
         let mut concluded = BTreeMap::new();
         let mut reviewers = BTreeMap::new();
@@ -761,6 +798,12 @@ impl WatchState {
             news.add(mr, found, own);
         }
         for mr in merged_now {
+            if self.hid(&archiving, &mr) {
+                if let Known::Yes(log) = &mut self.merges {
+                    log.finish(mr.id);
+                }
+                continue;
+            }
             if coverage.personal.covers(mr.project_id) && !merged_before.contains(&mr.id) {
                 let is_new = is_above(&authored_before, mr.id);
                 let entry = self.watched.entry(mr.id).or_insert_with(|| {
@@ -784,6 +827,14 @@ impl WatchState {
         if let Known::Yes(log) = &mut self.merges {
             log.give_up_late_readings(now_ms);
             log.abandon(|project| archiving.hides(project));
+        }
+        self.targets.hidden.extend(archiving.archived());
+        if let Some(shown) = shown_merged {
+            // Shown again, its hidden merges were just listed, or will never be.
+            self.targets
+                .hidden
+                .retain(|project| !archiving.shows(*project) && !shown.contains(project));
+            self.targets.merged_without_archived = archiving.is_excluded();
         }
         self.see_departures(&projects, &concluded, now_ms);
         if let Known::Yes(listed) = reviews {
@@ -896,8 +947,6 @@ impl WatchState {
     ) -> BTreeMap<MrId, Brought> {
         let authored_before = &self.authored.clone();
         let archiving = &observation.archiving;
-        // What a listing keeping archived projects shows after one that left them out is not new.
-        let is_revealed = self.targets.authored_without_archived && !archiving.is_excluded();
         let mut brought: BTreeMap<MrId, Brought> = BTreeMap::new();
         let mut bring = |mr: &MrRef, source: Source, is_new: bool| {
             let found = brought.entry(mr.id).or_insert_with(|| Brought {
@@ -925,7 +974,7 @@ impl WatchState {
                     bring(
                         &open.mr,
                         Source::Mine,
-                        is_above(authored_before, open.mr.id) && !is_revealed,
+                        is_above(authored_before, open.mr.id) && !archiving.is_revealed(open.mr.id),
                     );
                 }
             }
@@ -1120,7 +1169,6 @@ impl WatchState {
         now_ms: u64,
     ) -> Vec<(MrRef, News)> {
         let reached_before = std::mem::replace(&mut self.targets.reviewed, reached.clone());
-        let is_revealed = reached_before.without_archived && !reached.without_archived;
         let (mut known, is_baseline) = match std::mem::take(&mut self.reviews) {
             Known::Yes(known) => (known, false),
             Known::No => (BTreeMap::new(), true),
@@ -1157,8 +1205,10 @@ impl WatchState {
             };
             // What a newly named target holds is history, like what archiving hid.
             let was_hidden = known.get(&id).is_some_and(|entry| entry.archived);
-            let is_history =
-                is_baseline || is_revealed || was_hidden || !reached_before.holds(&open.mr);
+            let is_history = is_baseline
+                || archiving.is_revealed(id)
+                || was_hidden
+                || !reached_before.holds(&open.mr);
             let entry = known.entry(id).or_insert_with(|| ReviewState {
                 requested: is_history,
                 progress: Known::No,
@@ -2893,22 +2943,34 @@ mod tests {
     }
 
     #[test]
-    fn including_archived_projects_again_makes_their_review_requests_history() {
+    fn including_archived_projects_again_makes_only_what_they_hid_history() {
+        let awaiting = |id| review_in(id, ELSEWHERE, Known::Yes(ReviewProgress::Awaiting));
         let mut state = WatchState::default();
         see_reviews_without_archived(&mut state, vec![], &[]);
-        // Kept by GitLab now: one never seen, asked long ago.
-        let listed = vec![review_in(
-            20,
-            ELSEWHERE,
-            Known::Yes(ReviewProgress::Awaiting),
-        )];
-        assert_eq!(see_reviews(&mut state, listed), []);
-        assert_eq!(awaited(&state), [20]);
-        let listed = vec![review_in(
-            21,
-            ELSEWHERE,
-            Known::Yes(ReviewProgress::Awaiting),
-        )];
-        assert_eq!(see_reviews(&mut state, listed).len(), 1, "then news again");
+        let included = Coverage {
+            archived: Archived::Included,
+            ..Coverage::default()
+        };
+        let reveal = state.reveal(&included);
+        assert!(reveal.reviews && !reveal.authored && !reveal.merged);
+        assert_eq!(state.reveal(&Coverage::default()), Reveal::default());
+
+        // Kept by GitLab now: 20, asked long ago in an archived project, beside 21, asked since
+        // in an active one.
+        let (listed, readings) = [awaiting(20), awaiting(21)].into_iter().unzip();
+        let observation = Observation {
+            reviews: Known::Yes(listed),
+            readings,
+            archiving: Archiving::default().with_revealed([MrId(20)].into()),
+            ..Observation::default()
+        };
+        let alerts = state.observe(observation, &included, ME, NOW);
+        let told: Vec<u64> = alerts.iter().map(|alert| alert.mr.id.0).collect();
+        assert_eq!(told, [21]);
+        assert_eq!(awaited(&state), [20, 21]);
+        assert_eq!(state.reveal(&included), Reveal::default(), "compared once");
+
+        let alerts = see_reviews(&mut state, vec![awaiting(20), awaiting(21), awaiting(22)]);
+        assert_eq!(alerts.len(), 1, "then news again");
     }
 }

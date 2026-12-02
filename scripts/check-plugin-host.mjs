@@ -716,7 +716,12 @@ async function checkArchived() {
     sim.write('glab.log', '')
     sim.write('sent.log', '')
     assert.match(await worker.command('scan-now'), /1 autre suivie, 0 alerte envoyée\./)
-    assert.ok(listings().every((call) => call.includes('&non_archived=false&')), listings().join('\n'))
+    // Each listing, then the same without archived projects, to tell what was hidden: once.
+    assert.deepEqual(
+      listings().map((call) => call.match(/&non_archived=(true|false)&/)[1]),
+      ['false', 'true', 'false', 'true', 'false', 'true'],
+      listings().join('\n')
+    )
     assert.deepEqual(asked(), [])
     const { lastScan: back } = await worker.panel('watch.get')
     assert.deepEqual(back.attention.map((item) => item.reference), ['autre/depot!40'])

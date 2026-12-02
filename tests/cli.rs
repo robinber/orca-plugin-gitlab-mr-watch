@@ -1033,7 +1033,11 @@ fn archived_projects_are_asked_about_once_and_hidden_unless_the_scope_includes_t
     assert!(!bench.path("sent.log").exists(), "shown again silently");
     let log = bench.read("glab.log");
     assert_eq!(log.matches("non_archived=false").count(), 3, "{log}");
-    assert!(!log.contains("non_archived=true"), "{log}");
+    assert_eq!(
+        log.matches("non_archived=true").count(),
+        3,
+        "compared once, to tell what was hidden: {log}"
+    );
     assert!(!log.lines().any(|line| line == "projects/9"), "{log}");
 
     // Without anything else.
@@ -1042,6 +1046,7 @@ fn archived_projects_are_asked_about_once_and_hidden_unless_the_scope_includes_t
     assert_eq!((code, &report["status"]), (0, &json!("ok")), "{report}");
     let log = bench.read("glab.log");
     assert_eq!(log.matches("non_archived=false").count(), 3, "{log}");
+    assert!(!log.contains("non_archived=true"), "{log}");
     let is_project = |line: &str| {
         line.strip_prefix("projects/")
             .is_some_and(|id| id.bytes().all(|byte| byte.is_ascii_digit()))

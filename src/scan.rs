@@ -200,17 +200,27 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         errors: &mut Vec<String>,
     ) -> Observation {
         let archived = coverage.archived;
+        let reveal = state.reveal(coverage);
+        let mut revealed = BTreeSet::new();
+        let what = "tes merge requests ouvertes";
+        let authored = keep(self.gitlab.authored_open(me, archived), what, errors);
+        let without = reveal
+            .authored
+            .then_some(|| self.gitlab.authored_open(me, Archived::Excluded));
+        let authored = compare(authored, without, what, &mut revealed, errors);
+        let what = "tes demandes de review";
+        let reviews = keep(
+            self.gitlab.review_requested_open(me, archived),
+            what,
+            errors,
+        );
+        let without = reveal
+            .reviews
+            .then_some(|| self.gitlab.review_requested_open(me, Archived::Excluded));
+        let reviews = compare(reviews, without, what, &mut revealed, errors);
         let mut observation = Observation {
-            authored: keep(
-                self.gitlab.authored_open(me, archived),
-                "tes merge requests ouvertes",
-                errors,
-            ),
-            reviews: keep(
-                self.gitlab.review_requested_open(me, archived),
-                "tes demandes de review",
-                errors,
-            ),
+            authored,
+            reviews,
             ..Observation::default()
         };
         let read = in_parallel(&coverage.pins, |pin| self.gitlab.pinned(pin));
@@ -225,14 +235,16 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
                 )
             })
             .collect();
-        observation.archiving = self.ask_archiving(state, coverage, &observation, errors);
-        observation.projects = self.read_projects(state, coverage, &observation.archiving, errors);
+        let archiving = self.ask_archiving(state, coverage, &observation, errors);
+        observation.projects = self.read_projects(state, coverage, &archiving, errors);
         // After the open ones, so a merge request that merges meanwhile is in one listing at least.
-        observation.merged = keep(
-            self.read_merged(me, state, archived),
-            "tes merge requests fusionnées",
-            errors,
-        );
+        let what = "tes merge requests fusionnées";
+        let merged = keep(self.read_merged(me, state, archived), what, errors);
+        let without = reveal
+            .merged
+            .then_some(|| self.read_merged(me, state, Archived::Excluded));
+        observation.merged = compare(merged, without, what, &mut revealed, errors);
+        observation.archiving = archiving.with_revealed(revealed);
         let plan = state.plan(coverage, &observation, me);
         observation.readings = self.read_planned(&plan, errors);
         observation
@@ -516,6 +528,54 @@ fn keep<T>(result: Result<T, GitLabError>, what: &str, errors: &mut Vec<String>)
             Known::No
         }
     }
+}
+
+/// A merge request in a listing.
+trait Listed {
+    fn mr_id(&self) -> MrId;
+}
+
+impl Listed for OpenMr {
+    fn mr_id(&self) -> MrId {
+        self.mr.id
+    }
+}
+
+impl Listed for MergedMr {
+    fn mr_id(&self) -> MrId {
+        self.mr.id
+    }
+}
+
+/// Lists again `without` archived projects, when given: what `listed`, which includes them again,
+/// holds beyond that was hidden, and goes to `revealed`. Without that second listing, `listed`
+/// tells nothing either, so the next scan compares again rather than take what was hidden for
+/// news. `what` names the listing.
+fn compare<T: Listed>(
+    listed: Known<Vec<T>>,
+    without: Option<impl FnOnce() -> Result<Vec<T>, GitLabError>>,
+    what: &str,
+    revealed: &mut BTreeSet<MrId>,
+    errors: &mut Vec<String>,
+) -> Known<Vec<T>> {
+    let Some(without) = without else {
+        return listed;
+    };
+    let Known::Yes(listed) = listed else {
+        return Known::No;
+    };
+    let what = format!("{what}, sans les dépôts archivés");
+    let Known::Yes(without) = keep(without(), &what, errors) else {
+        return Known::No;
+    };
+    let kept: BTreeSet<MrId> = without.iter().map(Listed::mr_id).collect();
+    revealed.extend(
+        listed
+            .iter()
+            .map(Listed::mr_id)
+            .filter(|id| !kept.contains(id)),
+    );
+    Known::Yes(listed)
 }
 
 /// Maps `items` on a few threads, keeping their order.

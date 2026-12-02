@@ -5,10 +5,13 @@
 //! project, a pin, a merge request gone from a listing, an alert or a last reading still waiting)
 //! the scan asks GitLab, once per project. A project it could not ask about is neither shown nor
 //! told until a later scan can tell: a failure is never taken for archiving, nor for its absence.
+//!
+//! The first scan to include archived projects again lists once more without them: what only
+//! the listings including them hold was hidden.
 
 use std::collections::BTreeSet;
 
-use crate::domain::{OpenMr, ProjectId};
+use crate::domain::{MrId, OpenMr, ProjectId};
 use crate::scope::Archived;
 use crate::watch::Known;
 
@@ -21,6 +24,8 @@ pub(crate) struct Archiving {
     archived: BTreeSet<ProjectId>,
     /// Asked without an answer.
     unsure: BTreeSet<ProjectId>,
+    /// Held only by the listings including archived projects, as they include them again.
+    revealed: BTreeSet<MrId>,
 }
 
 impl Archiving {
@@ -49,6 +54,12 @@ impl Archiving {
         found
     }
 
+    /// What only the listings including archived projects again hold, beside the same listings
+    /// without them.
+    pub(crate) fn with_revealed(self, revealed: BTreeSet<MrId>) -> Self {
+        Self { revealed, ..self }
+    }
+
     pub(crate) fn is_excluded(&self) -> bool {
         self.excluded
     }
@@ -56,6 +67,16 @@ impl Archiving {
     /// Archived, while those are excluded: what it holds is hidden.
     pub(crate) fn hides(&self, project: ProjectId) -> bool {
         self.archived.contains(&project)
+    }
+
+    /// Found archived, while those are excluded.
+    pub(crate) fn archived(&self) -> impl Iterator<Item = ProjectId> + '_ {
+        self.archived.iter().copied()
+    }
+
+    /// Hidden until archived projects were included again: history.
+    pub(crate) fn is_revealed(&self, id: MrId) -> bool {
+        self.revealed.contains(&id)
     }
 
     /// Asked about without an answer: what it holds keeps its last known state, untold.

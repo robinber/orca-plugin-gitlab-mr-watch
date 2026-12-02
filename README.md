@@ -91,7 +91,11 @@ montre plus. Les dépôts actifs restent suivis comme avant.
 Les dépôts nommés et les MR épinglées restent enregistrés. Quand un dépôt redevient visible, parce
 qu'il est désarchivé ou que tu désactives le réglage, son historique est relevé sans alerte et ses
 problèmes actuels réapparaissent sous « À traiter ». Une fois le réglage désactivé, les MR des dépôts
-archivés sont suivies comme les autres.
+archivés sont suivies comme les autres. Les nouveautés des dépôts actifs, elles, continuent de partir
+pendant ce changement : au premier scan qui inclut de nouveau les dépôts archivés, tes listes sont
+relues une seconde fois sans eux, et seul ce qu'elles n'avaient pas montré est relevé sans alerte. Si
+cette seconde lecture échoue, la liste concernée attend le scan suivant. De même, une fusion cachée
+par l'archivage de son dépôt est relevée sans alerte quand ce dépôt redevient visible.
 
 Les listes de tes MR, de tes reviews et de tes fusions demandent toujours explicitement à GitLab
 d'inclure ou non les dépôts archivés (`non_archived`), car GitLab n'a pas la même valeur par défaut
@@ -164,6 +168,13 @@ déplacer ce dossier refait un premier relevé.
 - Une instance qui ignore `non_archived` : ses listes montrent alors les MR des dépôts archivés.
 - Une demande de review arrivée dans un dépôt archivé pendant qu'il était caché : quand il redevient
   visible, elle est relevée sans alerte, comme son historique.
+- Une fusion survenue dans un dépôt désarchivé entre son désarchivage et le scan suivant : elle est
+  relevée sans alerte avec celles que l'archivage avait cachées. Une fusion dans un dépôt archivé
+  sans qu'aucun scan l'ait vu archivé, puis désarchivé, part si elle est encore dans la fenêtre des
+  fusions.
+- Le premier scan qui inclut de nouveau les dépôts archivés lit chaque liste deux fois, à quelques
+  instants d'écart : une MR d'un dépôt actif qui se ferme, fusionne ou ne te demande plus de review
+  entre les deux lectures est relevée sans alerte, comme si elle avait été cachée.
 - Après un changement du réglage, le panneau montre le dernier relevé jusqu'au scan suivant.
 
 Les fusions de tes MR, elles, se rattrapent : après un arrêt ou une lecture en échec, toutes celles

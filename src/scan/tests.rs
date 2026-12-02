@@ -1775,9 +1775,9 @@ fn including_archived_projects_again_shows_them_silently_and_asks_nothing() {
     assert_eq!(references(&report), ["autre/depot!20", "autre/depot!30"]);
     let calls = bench.gitlab.take_calls();
     assert_eq!(
-        calls[..2],
-        ["authored +archived", "reviews +archived"],
-        "said explicitly, whatever the default"
+        calls[..3],
+        ["authored +archived", "authored", "reviews +archived"],
+        "said explicitly, whatever the default, and compared once"
     );
     assert!(calls.contains(&"merged +archived".to_owned()));
     assert_eq!(asked_archiving(&calls), Vec::<&str>::new());
@@ -1930,10 +1930,215 @@ fn the_last_reading_of_a_merge_in_a_project_since_archived_is_given_up() {
     assert_eq!(asked_archiving(&calls), ["archived 9"]);
     assert_eq!(reads_of(&calls, 5), Vec::<String>::new());
     bench.gitlab.archived.clear();
+    for _ in 0..2 {
+        bench.scan(&orca, Some(BOT_A), Mode::Live);
+        assert_eq!(
+            reads_of(&bench.gitlab.take_calls(), 5),
+            Vec::<String>::new()
+        );
+    }
+    assert_eq!(orca.take_sent().len(), 1, "the merge alone");
+}
+
+/// A merge of the user's in `autre/depot`, project 9, at `minute`.
+fn merged_elsewhere(id: u64, minute: u32) -> MergedMr {
+    MergedMr {
+        mr: open_in(id, 1, "autre/depot").mr,
+        merged_at: Some(at(minute)),
+        updated_at: at(minute),
+    }
+}
+
+fn alerted(report: &ScanReport) -> Vec<&str> {
+    report
+        .alerts
+        .iter()
+        .map(|alert| alert.reference.as_str())
+        .collect()
+}
+
+#[test]
+fn including_archived_projects_again_still_tells_what_is_new_in_active_ones() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.projects = PROJECTS.into();
+    bench.gitlab.archived = [9].into();
+    bench.gitlab.authored.push((
+        open_in(30, 1, "autre/depot"),
+        vec![note(300)],
+        Some(failed(3)),
+    ));
+    bench.gitlab.reviews = vec![(open_in(20, 5, "autre/depot"), ReviewProgress::Awaiting)];
+    let orca = available();
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+
+    // Meanwhile, in the active project: a review request, and a new merge request of the user's
+    // already commented. Archived projects are included again in the same scan.
+    bench
+        .gitlab
+        .reviews
+        .push((open(21, 5), ReviewProgress::Awaiting));
+    bench
+        .gitlab
+        .authored
+        .push((open(31, 1), vec![note(310)], None));
+    bench.scope = r#"{"excludeArchived":false}"#.parse().unwrap();
+    // The review requests cannot be told apart yet: they wait, the rest goes on.
+    bench.gitlab.down = ["reviews".to_owned()].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.status, Status::Partial);
+    assert_eq!(alerted(&report), ["groupe/projet!31"]);
+    assert_eq!(headlines(&report), [["1 nouveau commentaire"]]);
+
+    bench.gitlab.down.clear();
+    bench.gitlab.take_calls();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.status, Status::Ok);
+    assert_eq!(alerted(&report), ["groupe/projet!21"]);
+    assert_eq!(headlines(&report), [["demande de review"]]);
+    assert_eq!(
+        references(&report),
+        ["autre/depot!20", "groupe/projet!21", "autre/depot!30"],
+        "what was hidden is shown, untold"
+    );
+    let calls = bench.gitlab.take_calls();
+    assert!(calls.contains(&"reviews".to_owned()), "compared: {calls:?}");
+    assert!(!calls.contains(&"authored".to_owned()), "compared already");
+
+    // Compared once: the next scans list as usual and tell what comes.
+    bench.gitlab.authored[1].1.push(note(301));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(alerted(&report), ["autre/depot!30"]);
+    let calls = bench.gitlab.take_calls();
+    for listing in ["authored", "reviews", "merged"] {
+        assert!(!calls.contains(&listing.to_owned()), "{calls:?}");
+    }
+    assert_eq!(orca.take_sent().len(), 3);
+}
+
+#[test]
+fn a_merge_hidden_by_archiving_is_history_once_archived_projects_are_included_again() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.projects = PROJECTS.into();
+    bench.gitlab.archived = [9].into();
+    let orca = available();
     bench.scan(&orca, Some(BOT_A), Mode::Live);
+    // Merged since the last merge known, in a project archived before any scan saw it.
+    bench
+        .gitlab
+        .past
+        .push((open_in(5, 1, "autre/depot"), vec![note(50)], None));
+    bench.gitlab.merged_ids.insert(5);
+    bench.gitlab.merged.push(merged_elsewhere(5, 90));
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+
+    // A real merge in the active project, as archived projects are included again; the listing
+    // that tells them apart fails first, and the transition waits.
+    bench.gitlab.merge(10, 95);
+    bench.scope = r#"{"excludeArchived":false}"#.parse().unwrap();
+    bench.gitlab.down = ["merged".to_owned()].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.alerts.len()), (Status::Partial, 0));
+
+    bench.gitlab.down.clear();
+    bench.gitlab.take_calls();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.status, Status::Ok);
+    assert_eq!(alerted(&report), ["groupe/projet!10"]);
+    assert_eq!(headlines(&report), [["fusionnée"]]);
+    assert_eq!(
+        reads_of(&bench.gitlab.take_calls(), 5),
+        Vec::<String>::new(),
+        "no last reading of what was hidden"
+    );
+
+    // Listed again within the overlap: still history, and still not read.
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.alerts.len(), 0);
     assert_eq!(
         reads_of(&bench.gitlab.take_calls(), 5),
         Vec::<String>::new()
     );
-    assert_eq!(orca.take_sent().len(), 1, "the merge alone");
+    assert_eq!(orca.take_sent().len(), 1, "the merge in the active project");
+}
+
+#[test]
+fn a_merge_hidden_by_archiving_is_history_once_its_project_is_unarchived() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.projects = PROJECTS.into();
+    bench
+        .gitlab
+        .authored
+        .push((open_in(5, 1, "autre/depot"), vec![note(50)], None));
+    let orca = available();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+
+    // Archived, and merged meanwhile: hidden.
+    bench.gitlab.archived = [9].into();
+    bench.gitlab.close(5);
+    bench.gitlab.merged_ids.insert(5);
+    bench.gitlab.merged.push(merged_elsewhere(5, 90));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.alerts.len(), 0);
+    assert_eq!(asked_archiving(&bench.gitlab.take_calls()), ["archived 9"]);
+
+    // Unarchived, with a real merge in the active project in the same listing.
+    bench.gitlab.archived.clear();
+    bench.gitlab.merge(10, 95);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(alerted(&report), ["groupe/projet!10"]);
+    assert_eq!(headlines(&report), [["fusionnée"]]);
+    assert_eq!(
+        reads_of(&bench.gitlab.take_calls(), 5),
+        Vec::<String>::new()
+    );
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.alerts.len(), 0);
+    assert_eq!(
+        reads_of(&bench.gitlab.take_calls(), 5),
+        Vec::<String>::new()
+    );
+
+    // Shown again by that merge alone, its merges are news from then on, even one opened and
+    // merged between two scans.
+    bench
+        .gitlab
+        .past
+        .push((open_in(6, 1, "autre/depot"), Vec::new(), None));
+    bench.gitlab.merged_ids.insert(6);
+    bench.gitlab.merged.push(merged_elsewhere(6, 100));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(alerted(&report), ["autre/depot!6"]);
+    assert_eq!(orca.take_sent().len(), 2);
+}
+
+#[test]
+fn a_project_shown_again_by_an_open_merge_request_tells_its_merges() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.projects = PROJECTS.into();
+    bench
+        .gitlab
+        .authored
+        .push((open_in(5, 1, "autre/depot"), Vec::new(), None));
+    let orca = available();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+
+    // Archived, and closed meanwhile: found archived, with no merge hidden.
+    bench.gitlab.archived = [9].into();
+    bench.gitlab.close(5);
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+    assert_eq!(asked_archiving(&bench.gitlab.take_calls()), ["archived 9"]);
+
+    // Unarchived: a merge request of the user's listed there shows it again.
+    bench.gitlab.archived.clear();
+    bench
+        .gitlab
+        .authored
+        .push((open_in(6, 1, "autre/depot"), Vec::new(), None));
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+    bench.gitlab.close(6);
+    bench.gitlab.merged_ids.insert(6);
+    bench.gitlab.merged.push(merged_elsewhere(6, 100));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(alerted(&report), ["autre/depot!6"]);
+    assert_eq!(headlines(&report), [["fusionnée"]]);
 }
