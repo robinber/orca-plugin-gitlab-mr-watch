@@ -5,29 +5,6 @@
       "yes": 10
     },
     "watched": {
-      "8": {
-        "mr": null,
-        "sources": [
-          "mine"
-        ],
-        "notes": {
-          "yes": [
-            80
-          ]
-        },
-        "pipeline": {
-          "yes": null
-        },
-        "approvals": {
-          "yes": {}
-        },
-        "conflict": "no",
-        "changes_requested": "no",
-        "state": "no",
-        "blocking_discussions": "no",
-        "present": false,
-        "last_seen_ms": 1796227776853
-      },
       "10": {
         "mr": {
           "id": 10,

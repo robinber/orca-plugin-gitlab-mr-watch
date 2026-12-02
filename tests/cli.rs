@@ -1062,14 +1062,13 @@ fn a_state_of_an_older_format_is_refused_untouched_and_nothing_is_sent() {
     assert!(!bench.path("lookups.log").exists());
 }
 
-/// Written by version 0.5.0 under [`SCOPE`]: see [`Bench::left_by_0_5_0`].
+/// Written by version 0.5.0 under [`SCOPE`], then indented: see [`Bench::left_by_0_5_0`].
 const LEFT_BY_0_5_0: &str = include_str!("fixtures/state-0.5.0.json");
 
 impl Bench {
     /// GitLab as version 0.5.0 last read it, and the state it left: merge request 20 asks for a
     /// review in `g/p`, 11 merged before the first scan, a comment on 10 was handed to bot A,
-    /// which refused it, and one on 30 waits for a bot. Merge request 8, with no project, came
-    /// from a state of 0.4.0.
+    /// which refused it, and one on 30 waits for a bot.
     fn left_by_0_5_0() -> Self {
         let bench = Self::with_scope();
         bench.notes(&[101]);
