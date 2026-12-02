@@ -9,8 +9,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::domain::{
-    Approval, Host, MergedMr, MrId, MrIid, MrLink, MrRef, Note, NoteId, OpenMr, Pipeline,
-    ProjectId, ReviewProgress, User, UserId,
+    Approval, Host, Label, MergedMr, MrDetail, MrId, MrIid, MrLink, MrRef, MrState, Note, NoteId,
+    OpenMr, Pin, PinnedMr, Pipeline, ProjectId, ProjectPath, Reviewer, User, UserId,
 };
 use crate::process::{self, RunError, Runner};
 use crate::timestamp::Timestamp;
@@ -30,15 +30,18 @@ pub(crate) trait GitLab: Sync {
         author: UserId,
         from: Timestamp,
     ) -> Result<Vec<MergedMr>, GitLabError>;
+    fn project_id(&self, path: &ProjectPath) -> Result<ProjectId, GitLabError>;
+    /// The open merge requests of everyone in `project`, with `label` when one is given.
+    fn project_open(
+        &self,
+        project: ProjectId,
+        label: Option<&Label>,
+    ) -> Result<Vec<OpenMr>, GitLabError>;
+    fn pinned(&self, pin: &Pin) -> Result<PinnedMr, GitLabError>;
     fn notes(&self, mr: &MrRef) -> Result<Vec<Note>, GitLabError>;
     fn approvals(&self, mr: &MrRef) -> Result<Vec<Approval>, GitLabError>;
-    fn head_pipeline(&self, mr: &MrRef) -> Result<Option<Pipeline>, GitLabError>;
-    /// `None` when the user is no longer among the reviewers.
-    fn review_progress(
-        &self,
-        mr: &MrRef,
-        reviewer: UserId,
-    ) -> Result<Option<ReviewProgress>, GitLabError>;
+    fn detail(&self, mr: &MrRef) -> Result<MrDetail, GitLabError>;
+    fn reviewers(&self, mr: &MrRef) -> Result<Vec<Reviewer>, GitLabError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +60,8 @@ pub(crate) enum GitLabError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("GitLab answered `{endpoint}` with another merge request")]
+    Mismatch { endpoint: String },
 }
 
 /// [`GitLab`] over the `glab` executable and the account it is signed in with.
@@ -177,6 +182,40 @@ impl GitLab for GlabClient {
         .map(|listed| self.merged(listed))
     }
 
+    fn project_id(&self, path: &ProjectPath) -> Result<ProjectId, GitLabError> {
+        self.one::<IdDto<ProjectId>>(format!("projects/{}", path.encoded()))
+            .map(|project| project.id)
+    }
+
+    fn project_open(
+        &self,
+        project: ProjectId,
+        label: Option<&Label>,
+    ) -> Result<Vec<OpenMr>, GitLabError> {
+        let label = label.map_or(String::new(), |label| {
+            format!("&labels={}", label.encoded())
+        });
+        self.open(format!(
+            "projects/{project}/merge_requests?state=opened{label}&per_page=100&order_by=created_at&sort=asc"
+        ))
+    }
+
+    fn pinned(&self, pin: &Pin) -> Result<PinnedMr, GitLabError> {
+        let endpoint = format!(
+            "projects/{}/merge_requests/{}",
+            pin.project.encoded(),
+            pin.iid
+        );
+        let dto = self.one::<PinnedDto>(endpoint.clone())?;
+        if dto.mr.iid != pin.iid {
+            return Err(GitLabError::Mismatch { endpoint });
+        }
+        Ok(PinnedMr {
+            detail: dto.detail.into_detail(),
+            mr: dto.mr.into_mr_ref(&self.host),
+        })
+    }
+
     fn notes(&self, mr: &MrRef) -> Result<Vec<Note>, GitLabError> {
         let notes = self.all::<NoteDto>(format!(
             "{}/notes?per_page=100&order_by=created_at&sort=asc",
@@ -190,26 +229,23 @@ impl GitLab for GlabClient {
             .map(ApprovalsDto::into_approvals)
     }
 
-    fn head_pipeline(&self, mr: &MrRef) -> Result<Option<Pipeline>, GitLabError> {
+    fn detail(&self, mr: &MrRef) -> Result<MrDetail, GitLabError> {
         self.one::<MrDetailDto>(merge_request(mr))
-            .map(|detail| detail.head_pipeline)
+            .map(MrDetailDto::into_detail)
     }
 
-    fn review_progress(
-        &self,
-        mr: &MrRef,
-        reviewer: UserId,
-    ) -> Result<Option<ReviewProgress>, GitLabError> {
+    fn reviewers(&self, mr: &MrRef) -> Result<Vec<Reviewer>, GitLabError> {
         let reviewers =
             self.all::<ReviewerDto>(format!("{}/reviewers?per_page=100", merge_request(mr)))?;
         Ok(reviewers
             .iter()
-            .find(|entry| entry.user.id == reviewer)
-            .map(|entry| ReviewProgress::from_gitlab(&entry.state)))
+            .map(|entry| Reviewer::from_gitlab(entry.user.id, &entry.state))
+            .collect())
     }
 }
 
-// Endpoints hold only literals and numeric ids, so GitLab text never reaches an argument.
+// Endpoints hold only literals, numeric ids and what the person typed, checked and encoded: GitLab
+// text never reaches an argument.
 
 fn open_merge_requests(filter: &str, user: UserId) -> String {
     // A stable ascending order keeps pages from shifting when a merge request is created.
@@ -247,6 +283,11 @@ fn parse_pages<T: DeserializeOwned>(body: &[u8]) -> Result<Vec<T>, serde_json::E
 #[derive(Deserialize)]
 struct UserDto {
     id: UserId,
+}
+
+#[derive(Deserialize)]
+struct IdDto<T> {
+    id: T,
 }
 
 #[derive(Deserialize)]
@@ -315,9 +356,62 @@ impl ApprovalsDto {
     }
 }
 
+/// A state or check GitLab leaves out concludes nothing, rather than making the reading fail.
 #[derive(Deserialize)]
 struct MrDetailDto {
+    author: Option<UserDto>,
+    #[serde(default)]
+    state: Option<String>,
     head_pipeline: Option<Pipeline>,
+    #[serde(default)]
+    merge_status: Option<String>,
+    #[serde(default)]
+    has_conflicts: Option<bool>,
+    #[serde(default)]
+    detailed_merge_status: Option<String>,
+}
+
+impl MrDetailDto {
+    fn into_detail(self) -> MrDetail {
+        MrDetail {
+            author: self.author.map(|author| author.id),
+            state: self.state.as_deref().and_then(MrState::from_gitlab),
+            pipeline: self.head_pipeline,
+            conflict: MrDetail::conflict_from_gitlab(
+                self.merge_status.as_deref(),
+                self.has_conflicts,
+                self.detailed_merge_status.as_deref(),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PinnedDto {
+    #[serde(flatten)]
+    mr: PinnedMrDto,
+    #[serde(flatten)]
+    detail: MrDetailDto,
+}
+
+/// [`MrDto`] without its author, which [`MrDetailDto`] reads.
+#[derive(Deserialize)]
+struct PinnedMrDto {
+    id: MrId,
+    iid: MrIid,
+    project_id: ProjectId,
+    web_url: String,
+}
+
+impl PinnedMrDto {
+    fn into_mr_ref(self, host: &Host) -> MrRef {
+        MrRef {
+            id: self.id,
+            iid: self.iid,
+            project_id: self.project_id,
+            link: MrLink::parse(&self.web_url, host, self.iid),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -420,14 +514,107 @@ mod tests {
         assert!(read(r#"{"approved":true}"#).is_err());
     }
 
+    fn detail(body: &str) -> MrDetail {
+        serde_json::from_str::<MrDetailDto>(body)
+            .unwrap()
+            .into_detail()
+    }
+
     #[test]
-    fn merge_request_without_pipeline_decodes() {
-        let detail: MrDetailDto = serde_json::from_str(r#"{"head_pipeline":null}"#).unwrap();
-        assert!(detail.head_pipeline.is_none());
-        let detail: MrDetailDto = serde_json::from_str(
-            r#"{"head_pipeline":{"id":7,"status":"failed","web_url":"https://g/p/7","sha":"a"}}"#,
+    fn merge_request_without_pipeline_or_state_decodes() {
+        let read = detail(r#"{"head_pipeline":null}"#);
+        assert_eq!(
+            read,
+            MrDetail {
+                author: None,
+                state: None,
+                pipeline: None,
+                conflict: None
+            }
+        );
+        let read = detail(
+            r#"{"author":{"id":4},"state":"opened","title":"T","head_pipeline":{"id":7,"status":"failed","web_url":"https://g/p/7","sha":"a"}}"#,
+        );
+        assert!(read.pipeline.unwrap().has_failed());
+        assert_eq!(
+            (read.author, read.state),
+            (Some(UserId(4)), Some(MrState::Opened))
+        );
+    }
+
+    #[test]
+    fn only_a_state_gitlab_settled_concludes() {
+        for (state, expected) in [
+            ("opened", Some(MrState::Opened)),
+            ("merged", Some(MrState::Merged)),
+            ("closed", Some(MrState::Closed)),
+            ("locked", None),
+            ("brand_new", None),
+        ] {
+            let body = format!(r#"{{"state":"{state}","head_pipeline":null}}"#);
+            assert_eq!(detail(&body).state, expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_conflict_counts_once_gitlab_checked_it() {
+        let conflict =
+            |fields: &str| detail(&format!(r#"{{"head_pipeline":null{fields}}}"#)).conflict;
+        let checked = r#","merge_status":"cannot_be_merged","has_conflicts":true"#;
+        assert_eq!(conflict(checked), Some(true));
+        assert_eq!(
+            conflict(r#","detailed_merge_status":"conflict""#),
+            Some(true)
+        );
+        for cleared in [
+            r#","merge_status":"can_be_merged","has_conflicts":false"#,
+            r#","merge_status":"can_be_merged","detailed_merge_status":"ci_must_pass""#,
+            r#","detailed_merge_status":"mergeable""#,
+        ] {
+            assert_eq!(conflict(cleared), Some(false), "{cleared}");
+        }
+        for unknown in [
+            "",
+            r#","merge_status":"unchecked","has_conflicts":false"#,
+            r#","merge_status":"checking","has_conflicts":false"#,
+            r#","merge_status":"cannot_be_merged_recheck","has_conflicts":true"#,
+            r#","merge_status":"cannot_be_merged","has_conflicts":false"#,
+            r#","has_conflicts":true"#,
+            r#","detailed_merge_status":"checking""#,
+            r#","detailed_merge_status":"ci_must_pass""#,
+            r#","merge_status":"can_be_merged","detailed_merge_status":"conflict""#,
+        ] {
+            assert_eq!(conflict(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn reviewers_tell_progress_and_requested_changes() {
+        let reviewers: Vec<ReviewerDto> = parse_pages(
+            br#"[{"user":{"id":5},"state":"requested_changes"},{"user":{"id":6},"state":"unreviewed"},{"user":{"id":7},"state":"reviewed"}]"#,
         )
         .unwrap();
-        assert!(detail.head_pipeline.unwrap().has_failed());
+        let read: Vec<Reviewer> = reviewers
+            .iter()
+            .map(|entry| Reviewer::from_gitlab(entry.user.id, &entry.state))
+            .collect();
+        let changes: Vec<bool> = read.iter().map(|one| one.requests_changes).collect();
+        assert_eq!(changes, [true, false, false]);
+        assert_eq!(read[1].progress, crate::domain::ReviewProgress::Awaiting);
+        assert_eq!(read[0].progress, crate::domain::ReviewProgress::Submitted);
+    }
+
+    #[test]
+    fn a_pinned_merge_request_reads_its_ids_and_detail_at_once() {
+        let body = format!(
+            r#"{},"state":"merged","head_pipeline":null,"merge_status":"can_be_merged"}}"#,
+            MR.strip_suffix('}').unwrap()
+        );
+        let dto: PinnedDto = serde_json::from_str(&body).unwrap();
+        assert_eq!((dto.mr.id, dto.mr.iid), (MrId(9), MrIid(2)));
+        let detail = dto.detail.into_detail();
+        assert_eq!(detail.author, Some(UserId(1)));
+        assert_eq!(detail.state, Some(MrState::Merged));
+        assert_eq!(detail.conflict, Some(false));
     }
 }

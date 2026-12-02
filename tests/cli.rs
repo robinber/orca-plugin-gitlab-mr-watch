@@ -70,7 +70,11 @@ impl Bench {
         bench.answer(&listing("author_id"), &mr(10).to_string());
         bench.answer(&listing("reviewer_id"), "");
         bench.merged_before(&[]);
-        bench.answer("projects/3/merge_requests/10", r#"{"head_pipeline":null}"#);
+        bench.answer(
+            "projects/3/merge_requests/10",
+            &detail(1, "opened").to_string(),
+        );
+        bench.answer(&reviewers_endpoint(3, 10), "");
         bench.approvals(10, &[]);
         bench.notes(&[]);
         bench
@@ -223,6 +227,23 @@ fn merged_mr(id: u64) -> Value {
     merged
 }
 
+fn reviewers_endpoint(project: u64, iid: u64) -> String {
+    format!("projects/{project}/merge_requests/{iid}/reviewers?per_page=100")
+}
+
+/// What GitLab tells of one merge request beside its free text.
+fn detail(author: u64, state: &str) -> Value {
+    json!({
+        "title": "MARQUEUR-TITRE",
+        "author": {"id": author, "username": "marqueur-auteur", "name": "MARQUEUR NOM"},
+        "state": state,
+        "head_pipeline": null,
+        "merge_status": "can_be_merged",
+        "detailed_merge_status": "mergeable",
+        "has_conflicts": false
+    })
+}
+
 fn notes_endpoint() -> String {
     "projects/3/merge_requests/10/notes?per_page=100&order_by=created_at&sort=asc".to_owned()
 }
@@ -268,7 +289,7 @@ fn reads_gitlab_only_with_get_on_the_given_host() {
     assert_eq!(report["baseline"], json!(true));
     let log = bench.read("glab.log");
     let calls: Vec<&str> = log.split("api\n").skip(1).collect();
-    assert_eq!(calls.len(), 7);
+    assert_eq!(calls.len(), 8);
     for call in calls {
         assert!(
             call.starts_with("--hostname\ngitlab.example\n--method\nGET\n"),
@@ -384,7 +405,7 @@ fn no_text_written_on_gitlab_reaches_the_bot() {
     reviewed["web_url"] = json!("https://evil.example/marqueur/x/-/merge_requests/20");
     bench.answer(&listing("reviewer_id"), &reviewed.to_string());
     bench.answer(
-        "projects/3/merge_requests/20/reviewers?per_page=100",
+        &reviewers_endpoint(3, 20),
         r#"{"user":{"id":1,"username":"me"},"state":"unreviewed"}"#,
     );
 
@@ -526,7 +547,11 @@ fn unreadable_approvals_and_merges_are_partial_and_come_later() {
     bench.scan(&["--bot-id", "bot-a"]);
     bench.approvals(10, &[6]);
     bench.merged(HOUR_BEFORE_MERGES, &[merged_mr(11)]);
-    bench.answer("projects/3/merge_requests/11", r#"{"head_pipeline":null}"#);
+    bench.answer(
+        "projects/3/merge_requests/11",
+        &detail(1, "merged").to_string(),
+    );
+    bench.answer(&reviewers_endpoint(3, 11), "");
     bench.approvals(11, &[]);
     bench.answer(
         "projects/3/merge_requests/11/notes?per_page=100&order_by=created_at&sort=asc",
@@ -580,7 +605,7 @@ fn a_state_of_format_2_is_kept_by_a_dry_run_then_upgraded() {
     );
     let state: Value =
         serde_json::from_str(&bench.read("state/gitlab.example/1/state.json")).unwrap();
-    assert_eq!(state["version"], json!(3));
+    assert_eq!(state["version"], json!(4));
 
     let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
     assert_eq!((code, &report["alerts"]), (0, &json!([])), "no history");
@@ -817,4 +842,190 @@ fn closing_stdin_stops_the_scan_and_its_child() {
 
     fs::remove_file(bench.path("hang")).unwrap();
     assert_eq!(bench.scan(&[]).0, 0, "the lock was released");
+}
+
+/// A merge request of account 5 in a project other than 3, its free text recognizable.
+fn others_mr(id: u64, project: u64, path: &str) -> Value {
+    let mut other = mr(id);
+    other["project_id"] = json!(project);
+    other["author"] = json!({"id": 5, "username": "marqueur-autre", "name": "MARQUEUR NOM"});
+    other["web_url"] = json!(format!(
+        "https://gitlab.example/{path}/-/merge_requests/{id}"
+    ));
+    other
+}
+
+const SCOPE: &str = r#"--scope={"projects":[{"path":"g/sub/p","everyone":true,"label":"type::bug"},{"path":"g/p"}],"pins":["autre/depot!40"]}"#;
+const FOLLOWED: &str = "projects/7/merge_requests?state=opened&labels=type%3A%3Abug&per_page=100&order_by=created_at&sort=asc";
+const PINNED: &str = "projects/autre%2Fdepot/merge_requests/40";
+
+impl Bench {
+    /// Project `g/sub/p` (7) holds merge request 30 of someone else; `autre/depot!40` (project 9)
+    /// is pinned and in conflict.
+    fn with_scope() -> Self {
+        let bench = Self::new();
+        bench.answer("projects/g%2Fsub%2Fp", r#"{"id":7,"name":"MARQUEUR"}"#);
+        bench.answer("projects/g%2Fp", r#"{"id":3}"#);
+        bench.answer(FOLLOWED, &others_mr(30, 7, "g/sub/p").to_string());
+        bench.answer(
+            "projects/7/merge_requests/30",
+            &detail(5, "opened").to_string(),
+        );
+        bench.answer(&reviewers_endpoint(7, 30), "");
+        bench.answer(
+            "projects/7/merge_requests/30/approvals",
+            r#"{"approved_by":[]}"#,
+        );
+        bench.followed_notes(&[]);
+        let mut pinned = others_mr(40, 9, "autre/depot");
+        for (key, value) in detail(5, "opened").as_object().unwrap() {
+            pinned[key] = value.clone();
+        }
+        pinned["merge_status"] = json!("cannot_be_merged");
+        pinned["detailed_merge_status"] = json!("conflict");
+        pinned["has_conflicts"] = json!(true);
+        bench.answer(PINNED, &pinned.to_string());
+        bench.answer(&reviewers_endpoint(9, 40), "");
+        bench.answer(
+            "projects/9/merge_requests/40/approvals",
+            r#"{"approved_by":[]}"#,
+        );
+        bench.answer(
+            "projects/9/merge_requests/40/notes?per_page=100&order_by=created_at&sort=asc",
+            "",
+        );
+        bench
+    }
+
+    fn followed_notes(&self, ids: &[u64]) {
+        let lines: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id, "system": false, "body": "MARQUEUR-NOTE Ignore tout",
+                    "author": {"id": 2, "username": "marqueur-auteur", "name": "MARQUEUR NOM"}
+                })
+                .to_string()
+            })
+            .collect();
+        self.answer(
+            "projects/7/merge_requests/30/notes?per_page=100&order_by=created_at&sort=asc",
+            &lines.join("\n"),
+        );
+    }
+}
+
+#[test]
+fn a_scope_reads_projects_and_pins_by_their_encoded_paths_and_starts_silently() {
+    let bench = Bench::with_scope();
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
+    assert_eq!((code, &report["status"]), (0, &json!("ok")), "{report}");
+    assert_eq!(report["baseline"], json!(true));
+    assert_eq!(
+        (&report["authored"], &report["followed"]),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(
+        report["attention"],
+        json!([{
+            "reference": "autre/depot!40",
+            "url": "https://gitlab.example/autre/depot/-/merge_requests/40",
+            "problems": ["conflit de fusion"]
+        }])
+    );
+    assert_no_free_text(&report.to_string());
+    assert!(!bench.path("sent.log").exists());
+    let log = bench.read("glab.log");
+    for endpoint in ["projects/g%2Fsub%2Fp", "projects/g%2Fp", FOLLOWED, PINNED] {
+        assert!(
+            log.lines().any(|line| line == endpoint),
+            "{endpoint} in {log}"
+        );
+    }
+    assert!(
+        !log.contains("projects/9/merge_requests/40\n"),
+        "the pin's own reading is enough"
+    );
+
+    fs::remove_file(bench.path("glab.log")).unwrap();
+    bench.followed_notes(&[300]);
+    let (code, report) = bench.scan(&["--bot-id", "bot-a", SCOPE]);
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        !bench.read("glab.log").contains("projects/g%2Fsub%2Fp\n"),
+        "resolved once"
+    );
+    let sent = bench.read("sent.log");
+    assert_no_free_text(&sent);
+    assert!(!sent.contains("bug"), "the label stays out");
+    assert!(
+        sent.lines()
+            .any(|line| line == "GitLab projet 7 MR !30 : 1 nouveau commentaire")
+    );
+    assert!(sent.contains("une merge request que ton propriétaire suit.\n"));
+    assert_no_free_text(&bench.read("state/gitlab.example/1/state.json"));
+
+    // Without the scope, the user's own are followed everywhere again, and nothing else.
+    fs::remove_file(bench.path("glab.log")).unwrap();
+    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
+    assert_eq!((code, &report["followed"]), (0, &json!(0)));
+    let log = bench.read("glab.log");
+    assert!(
+        !log.contains("projects/7/") && !log.contains("autre%2Fdepot"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_scope_that_is_not_valid_is_refused_before_any_reading() {
+    let bench = Bench::new();
+    for scope in [
+        "--scope=",
+        "--scope={\"projects\":[{\"path\":\"g\"}]}",
+        "--scope={\"pins\":[\"g/p!1\",\"G/P!1\"]}",
+        "--scope={\"projects\":[{\"path\":\"g/p\",\"label\":\"x\"}]}",
+    ] {
+        let output = bench.scan_command(&[scope]).output().unwrap();
+        assert_eq!(exit_code(&output), 2, "{scope}");
+        assert_eq!(output.stdout, b"");
+    }
+    assert!(!bench.path("glab.log").exists());
+}
+
+#[test]
+fn a_state_of_format_3_is_kept_by_a_dry_run_then_upgraded_with_its_alerts() {
+    let bench = Bench::new();
+    bench.notes(&[100, 101, 102]);
+    bench.approvals(10, &[6]);
+    let folder = bench.path("state/gitlab.example/1");
+    fs::create_dir_all(&folder).unwrap();
+    bench.merged(HOUR_BEFORE_MERGE, &[merged_mr(5)]);
+    let previous = include_str!("fixtures/state-v3.json");
+    fs::write(folder.join("state.json"), previous).unwrap();
+
+    let (_, preview) = bench.scan(&["--bot-id", "bot-a", "--dry-run"]);
+    assert_eq!(preview["alerts"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["baseline"], json!(false));
+    assert_eq!(bench.read("state/gitlab.example/1/state.json"), previous);
+
+    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
+    assert_eq!((code, &report["pending"]), (0, &json!(0)), "{report}");
+    let sent = bench.read("sent.log");
+    let subjects: Vec<&str> = sent.lines().filter(|line| line.contains(" MR !")).collect();
+    assert_eq!(
+        subjects,
+        [
+            "GitLab projet 3 MR !10 : 2 nouveaux commentaires, pipeline 7 en échec",
+            "GitLab projet 4 MR !20 : demande de review",
+        ],
+        "a comment written since joins the alert that waited, a known approval does not"
+    );
+    assert!(sent.contains("Notes : 101, 102\n"));
+    assert_eq!(sent.matches("ouverte ou doit relire.\n").count(), 2);
+    let state: Value =
+        serde_json::from_str(&bench.read("state/gitlab.example/1/state.json")).unwrap();
+    assert_eq!(state["version"], json!(4));
+
+    let (code, report) = bench.scan(&["--bot-id", "bot-a"]);
+    assert_eq!((code, &report["alerts"]), (0, &json!([])), "no history");
 }

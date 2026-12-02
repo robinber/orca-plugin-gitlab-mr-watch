@@ -31,7 +31,11 @@ pub(crate) struct ScanReport {
     pub(crate) baseline: bool,
     pub(crate) authored: usize,
     pub(crate) reviews: usize,
+    /// Open merge requests of others watched through a followed project or a pin.
+    pub(crate) followed: usize,
     pub(crate) alerts: Vec<AlertReport>,
+    /// What needs the user now, already told or not: for the panel, never for a bot.
+    pub(crate) attention: Vec<AttentionReport>,
     /// Alerts kept for a later scan.
     pub(crate) pending: usize,
     pub(crate) recipient: Recipient,
@@ -49,6 +53,14 @@ pub(crate) struct AlertReport {
     /// The message itself, in a dry run only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) message: Option<MessageReport>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttentionReport {
+    pub(crate) reference: String,
+    pub(crate) url: Option<String>,
+    pub(crate) problems: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

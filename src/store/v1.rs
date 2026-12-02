@@ -11,15 +11,16 @@ use uuid::Uuid;
 use crate::domain::{BotId, Host, MrId, MrIid, MrLink, MrRef, NoteId, PipelineId, ProjectId};
 use crate::orca::Handoff;
 use crate::watch::{
-    Alert, AuthoredState, Known, NewComments, News, PendingAlert, ReviewRequestKind, ReviewState,
-    WatchState,
+    Alert, Known, NewComments, News, PendingAlert, ReviewRequestKind, ReviewState, WatchState,
 };
+
+use super::v3;
 
 pub(super) const FORMAT_VERSION: u32 = 1;
 
 #[derive(Deserialize)]
 pub(super) struct State {
-    authored: Known<AuthoredState>,
+    authored: Known<v3::Authored>,
     reviews: Known<BTreeMap<MrId, ReviewState>>,
     outbox: Vec<Pending>,
 }
@@ -80,7 +81,7 @@ struct Attempt {
 
 impl State {
     pub(super) fn upgrade(self, host: &Host) -> WatchState {
-        WatchState {
+        v3::State {
             authored: self.authored,
             reviews: self.reviews,
             merges: Known::No,
@@ -90,6 +91,7 @@ impl State {
                 .map(|pending| pending.upgrade(host))
                 .collect(),
         }
+        .upgrade()
     }
 }
 
@@ -130,6 +132,7 @@ impl Pending {
                     failed_pipeline: news.failed_pipeline.map(|pipeline| pipeline.id),
                     ..News::default()
                 },
+                followed: false,
             },
             attempt: self.attempt.map(|attempt| Handoff {
                 request_id: attempt.request_id,

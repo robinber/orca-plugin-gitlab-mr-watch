@@ -15,6 +15,7 @@ function scenario(current: WatchView, bots: () => { bots: Bot[] } = () => ({ bot
       'watch.get': () => current,
       'watch.scan': () => current,
       'settings.save': () => current,
+      'scope.save': () => current,
       'bots.list': bots
     }
   }
@@ -79,5 +80,28 @@ export default defineCheck({
       lastScan: null
     })
   ),
-  invalidHost: scenario(view({ botId: 'id-alpha', host: 'https://gitlab.example' }))
+  invalidHost: scenario(view({ botId: 'id-alpha', host: 'https://gitlab.example' })),
+  scopeAndAttention: scenario(
+    view({
+      botId: 'id-alpha',
+      scope: {
+        projects: [
+          { path: 'groupe/projet', everyone: true, label: 'type::bug' },
+          { path: 'groupe/autre', everyone: false }
+        ],
+        pins: ['ailleurs/depot!12']
+      },
+      lastScan: report({
+        followed: 4,
+        attention: [
+          {
+            reference: 'ailleurs/depot!12',
+            url: 'https://gitlab.example/ailleurs/depot/-/merge_requests/12',
+            problems: ['conflit de fusion', '1 demande de changements']
+          },
+          { reference: 'projet 3 !4', url: null, problems: ['review attendue'] }
+        ]
+      })
+    })
+  )
 })

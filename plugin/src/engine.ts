@@ -4,8 +4,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Bot, ScanReport } from './protocol'
+import { isEmptyScope, type Scope } from './scope'
 
-export type ScanOptions = { host: string; botId: string; dryRun: boolean }
+export type ScanOptions = { host: string; botId: string; dryRun: boolean; scope: Scope }
 
 export type Engine = {
   scan(options: ScanOptions): Promise<ScanReport>
@@ -80,10 +81,14 @@ export function createEngine(binary: string, orcaCommand: string | null): Engine
   }
 
   return {
-    async scan({ host, botId, dryRun }) {
+    async scan({ host, botId, dryRun, scope }) {
       const args = ['scan', `--host=${host}`, '--stop-with-stdin', ...orcaArgs]
       if (botId) {
         args.push(`--bot-id=${botId}`)
+      }
+      // Without one, the engine follows what every version before 0.5.0 did.
+      if (!isEmptyScope(scope)) {
+        args.push(`--scope=${JSON.stringify(scope)}`)
       }
       if (dryRun) {
         args.push('--dry-run')

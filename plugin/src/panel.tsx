@@ -22,7 +22,8 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Alert, Bot, ScanMode, ScanReport, WatchView } from './protocol'
+import type { Alert, Attention, Bot, ScanMode, ScanReport, WatchView } from './protocol'
+import { ScopeCard } from './scope-form'
 import { SettingsForm } from './settings-form'
 import { nextScan, summary } from './status'
 
@@ -113,6 +114,8 @@ function Content({ view }: { view: WatchView }) {
         <Spinner label={view.running === 'live' ? 'Scan en cours' : 'Scan à blanc en cours'} />
       )}
       <LastScan view={view} />
+      <ToHandle attention={view.lastScan?.attention ?? []} />
+      {view.host !== '' && <ScopeCard view={view} onSaved={(saved) => set(watch, saved)} />}
       {view.lastDryRun && <DryRun report={view.lastDryRun} />}
     </Stack>
   )
@@ -287,5 +290,33 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
         )
       })}
     </List>
+  )
+}
+
+/** What still needs the person at the last scan, alerted only when it appeared. */
+function ToHandle({ attention }: { attention: Attention[] }) {
+  if (attention.length === 0) {
+    return null
+  }
+  return (
+    <Card
+      title="À traiter"
+      description="Encore vrai au dernier scan ; chaque problème n'est alerté qu'à son apparition."
+    >
+      <List>
+        {attention.map((item) => {
+          const { url } = item
+          return (
+            <ListItem
+              key={item.reference}
+              title={item.reference}
+              description={item.problems.join(', ')}
+              icon="warning"
+              {...(url ? { onPress: () => shell.openExternal(url) } : {})}
+            />
+          )
+        })}
+      </List>
+    </Card>
   )
 }

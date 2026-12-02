@@ -2,23 +2,32 @@
 //!
 //! The first successful reading of anything is its baseline and is silent. A reading that
 //! failed leaves what was known untouched, so the next scan compares against the same facts.
+//!
+//! A merge request is watched once, whatever brings it: being the user's own, a project followed
+//! for everyone, or a pin. When no target brings it any more, it is forgotten, so naming that
+//! target again starts with a silent baseline instead of the history of the time in between.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    Approval, MergedMr, MrId, MrRef, Note, NoteId, OpenMr, Pipeline, PipelineId, ReviewProgress,
-    UserId,
+    Approval, MergedMr, MrDetail, MrId, MrRef, MrState, Note, NoteId, OpenMr, Pin, PinnedMr,
+    Pipeline, PipelineId, ProjectId, ProjectPath, ReviewProgress, Reviewer, UserId,
 };
 use crate::merges::MergeLog;
 use crate::orca::Handoff;
+use crate::scope::{Coverage, Reach};
 use crate::timestamp::Timestamp;
 
 /// Comments, and approvals, named per merge request; the rest is counted.
 pub(crate) const NAMED_IDS: usize = 5;
 /// How long a merge request that is no longer listed is remembered, for when it reopens.
 const RETENTION_MS: u64 = 180 * 24 * 60 * 60 * 1000;
+/// How long a merge request gone from a followed project's listing is read again to learn why.
+const DEPARTURE_MS: u64 = 24 * 60 * 60 * 1000;
+/// Merge requests the report lists as needing attention, at most.
+pub(crate) const ATTENTION_LIMIT: usize = 50;
 
 /// A fact that may not have been read: ever, in [`WatchState`], or by one scan, in an
 /// [`Observation`].
@@ -35,10 +44,17 @@ impl<T> Known<T> {
         matches!(self, Self::Yes(_))
     }
 
-    pub(crate) fn map<U>(self, change: impl FnOnce(T) -> U) -> Known<U> {
+    pub(crate) fn as_ref(&self) -> Known<&T> {
         match self {
-            Self::Yes(value) => Known::Yes(change(value)),
+            Self::Yes(value) => Known::Yes(value),
             Self::No => Known::No,
+        }
+    }
+
+    fn ok(self) -> Option<T> {
+        match self {
+            Self::Yes(value) => Some(value),
+            Self::No => None,
         }
     }
 }
@@ -46,31 +62,85 @@ impl<T> Known<T> {
 /// Everything remembered between scans.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct WatchState {
-    pub(crate) authored: Known<AuthoredState>,
+    /// Newest of the user's open merge requests a listing held, once one succeeded. Ids follow
+    /// creation order, so an unknown one above it is new, and an unknown one below it was closed
+    /// at the baseline and reopened since.
+    pub(crate) authored: Known<Option<MrId>>,
+    /// Every merge request watched for its activity, whatever brings it.
+    pub(crate) watched: BTreeMap<MrId, WatchedMr>,
     pub(crate) reviews: Known<BTreeMap<MrId, ReviewState>>,
-    /// Absent from state format 2, hence not known.
-    #[serde(default)]
     pub(crate) merges: Known<MergeLog>,
+    pub(crate) targets: Targets,
     /// Alerts no bot has received yet, oldest first.
     pub(crate) outbox: Vec<PendingAlert>,
 }
 
+/// What the scans before knew of the targets named.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AuthoredState {
-    /// Newest merge request seen so far. Ids follow creation order, so an unknown one above it is
-    /// new, and an unknown one below it was closed at the baseline and reopened since.
-    highest_id: Option<MrId>,
-    mrs: BTreeMap<MrId, AuthoredMrState>,
+pub(crate) struct Targets {
+    /// Ids GitLab gave the project paths named, kept while they are named.
+    pub(crate) paths: BTreeMap<ProjectPath, ProjectId>,
+    /// Newest merge request listed in each project followed for everyone, once a listing of it
+    /// succeeded: until then, all it lists is history.
+    projects: BTreeMap<ProjectId, Option<MrId>>,
+    /// The merge request each pin names, once read.
+    pins: BTreeMap<Pin, MrId>,
+    /// Where review requests counted at the last listing of them, so those of a newly named
+    /// target are history.
+    reviewed: Reached,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Reached {
+    reach: Reach,
+    pins: BTreeSet<MrId>,
+}
+
+impl Reached {
+    fn holds(&self, mr: &MrRef) -> bool {
+        self.reach.covers(mr.project_id) || self.pins.contains(&mr.id)
+    }
+}
+
+/// What brings a merge request into the watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Source {
+    /// The user opened it.
+    Mine,
+    /// Its project is followed for everyone.
+    Project(ProjectId),
+    /// It is pinned.
+    Pin,
+}
+
+/// State format 3 watched only the user's own merge requests.
+fn only_mine() -> BTreeSet<Source> {
+    [Source::Mine].into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct AuthoredMrState {
+pub(crate) struct WatchedMr {
+    /// Its ids and page as last listed or read. Absent from format 3.
+    #[serde(default)]
+    mr: Option<MrRef>,
+    #[serde(default = "only_mine")]
+    sources: BTreeSet<Source>,
     notes: Known<BTreeSet<NoteId>>,
     pipeline: Known<Option<Pipeline>>,
     /// When each person approved, for approvals withdrawn since too. Absent from state format 2,
     /// hence not known.
     #[serde(default)]
     approvals: Known<BTreeMap<UserId, Option<Timestamp>>>,
+    /// Whether GitLab last confirmed a conflict. Absent from format 3, like what follows.
+    #[serde(default)]
+    conflict: Known<bool>,
+    /// Who asks for changes.
+    #[serde(default)]
+    changes_requested: Known<BTreeSet<UserId>>,
+    #[serde(default)]
+    state: Known<MrState>,
+    /// Last scan a listing or a pin held it.
     last_seen_ms: u64,
 }
 
@@ -79,40 +149,71 @@ pub(crate) struct ReviewState {
     /// Whether the last listing held it.
     requested: bool,
     progress: Known<ReviewProgress>,
+    /// Absent from format 3.
+    #[serde(default)]
+    mr: Option<MrRef>,
     last_seen_ms: u64,
 }
 
 /// One reading of GitLab. What could not be read is not known.
 #[derive(Debug, Default)]
 pub(crate) struct Observation {
-    pub(crate) authored: Known<Vec<AuthoredMr>>,
-    pub(crate) reviews: Known<Vec<ReviewRequest>>,
+    /// The user's open merge requests, wherever they are.
+    pub(crate) authored: Known<Vec<OpenMr>>,
+    /// Open merge requests that ask the user's review, wherever they are.
+    pub(crate) reviews: Known<Vec<OpenMr>>,
     /// Listed as [`WatchState::merges`] asks: the last ones while it is not known, all those that
-    /// may be new after that.
+    /// may be new after that. Wherever they are, so the log of merges stays whole.
     pub(crate) merged: Known<Vec<MergedMr>>,
-    /// The merge requests [`WatchState::merged_to_read`] named.
-    pub(crate) last_readings: Vec<AuthoredMr>,
+    /// The open merge requests of each project followed for everyone.
+    pub(crate) projects: BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
+    pub(crate) pins: BTreeMap<Pin, Known<PinnedMr>>,
+    /// What [`WatchState::plan`] named, read.
+    pub(crate) readings: Vec<Reading>,
 }
 
-#[derive(Debug)]
-pub(crate) struct AuthoredMr {
+/// A merge request to read, and how much of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Planned {
     pub(crate) mr: MrRef,
-    pub(crate) notes: Known<Vec<Note>>,
-    /// The merge request may have no pipeline at all.
-    pub(crate) pipeline: Known<Option<Pipeline>>,
-    pub(crate) approvals: Known<Vec<Approval>>,
-}
-
-impl AuthoredMr {
-    fn is_whole(&self) -> bool {
-        self.notes.is_known() && self.pipeline.is_known() && self.approvals.is_known()
-    }
+    /// When a listing or the reading of a pin already told.
+    pub(crate) author: Option<UserId>,
+    /// Read already, for a pin.
+    pub(crate) detail: Option<MrDetail>,
+    /// Comments, approvals, pipeline, mergeability and reviewers; else only the reviewers, for a
+    /// review request.
+    pub(crate) activity: bool,
 }
 
 #[derive(Debug)]
-pub(crate) struct ReviewRequest {
-    pub(crate) open: OpenMr,
-    pub(crate) progress: Known<ReviewProgress>,
+pub(crate) struct Reading {
+    pub(crate) mr: MrRef,
+    pub(crate) author: Option<UserId>,
+    pub(crate) activity: bool,
+    pub(crate) detail: Known<MrDetail>,
+    pub(crate) notes: Known<Vec<Note>>,
+    pub(crate) approvals: Known<Vec<Approval>>,
+    pub(crate) reviewers: Known<Vec<Reviewer>>,
+}
+
+impl Reading {
+    fn is_whole(&self) -> bool {
+        self.detail.is_known()
+            && self.notes.is_known()
+            && self.approvals.is_known()
+            && self.reviewers.is_known()
+    }
+
+    /// The author, from the reading itself or else from what named it.
+    fn author(&self) -> Option<UserId> {
+        match &self.detail {
+            Known::Yes(MrDetail {
+                author: Some(author),
+                ..
+            }) => Some(*author),
+            _ => self.author,
+        }
+    }
 }
 
 /// All that is new on one merge request.
@@ -120,6 +221,10 @@ pub(crate) struct ReviewRequest {
 pub(crate) struct Alert {
     pub(crate) mr: MrRef,
     pub(crate) news: News,
+    /// Neither opened by the user nor asking their review: they follow it. Absent from formats
+    /// before 4, which had no other kind.
+    #[serde(default)]
+    pub(crate) followed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +237,11 @@ pub(crate) struct News {
     pub(crate) approvals: BTreeSet<UserId>,
     #[serde(default)]
     pub(crate) merged: bool,
+    /// Who newly asks for changes. Absent from formats before 4, like the conflict.
+    #[serde(default)]
+    pub(crate) changes_requested: BTreeSet<UserId>,
+    #[serde(default)]
+    pub(crate) conflict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +275,8 @@ impl News {
         self.failed_pipeline = later.failed_pipeline.or(self.failed_pipeline.take());
         self.approvals.extend(later.approvals);
         self.merged |= later.merged;
+        self.changes_requested.extend(later.changes_requested);
+        self.conflict |= later.conflict;
     }
 }
 
@@ -174,6 +286,60 @@ pub(crate) struct PendingAlert {
     pub(crate) alert: Alert,
     /// The message of the latest attempt, whose outcome may be unknown.
     pub(crate) attempt: Option<Handoff>,
+}
+
+/// A merge request that needs the user now, as the state after a scan tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attention {
+    pub(crate) mr: MrRef,
+    pub(crate) problems: Vec<Problem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Problem {
+    ReviewAwaited,
+    ChangesRequested(usize),
+    FailedPipeline(PipelineId),
+    Conflict,
+}
+
+/// How many open merge requests one scan found within its coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) authored: usize,
+    pub(crate) reviews: usize,
+    /// Those of others that a followed project or a pin brings.
+    pub(crate) followed: usize,
+}
+
+/// News gathered during one scan, one alert per merge request.
+#[derive(Default)]
+struct Gathered(BTreeMap<MrId, Alert>);
+
+impl Gathered {
+    /// `own` tells whether the user opened the merge request or is asked to review it.
+    fn add(&mut self, mr: MrRef, found: News, own: bool) {
+        if found.is_empty() {
+            return;
+        }
+        let alert = self.0.entry(mr.id).or_insert_with(|| Alert {
+            mr,
+            news: News::default(),
+            followed: true,
+        });
+        alert.news.absorb(found);
+        alert.followed &= !own;
+    }
+}
+
+/// The merge requests a scan lists, and what brings each.
+struct Brought {
+    mr: MrRef,
+    sources: BTreeSet<Source>,
+    /// Opened since a listing that would have held it.
+    is_new: bool,
+    /// Held by a listing of open merge requests.
+    is_open: bool,
 }
 
 impl WatchState {
@@ -190,6 +356,7 @@ impl WatchState {
             Some(pending) => {
                 pending.alert.mr = alert.mr;
                 pending.alert.news.absorb(alert.news);
+                pending.alert.followed &= alert.followed;
             }
             None => self.outbox.push(PendingAlert {
                 alert,
@@ -206,146 +373,561 @@ impl WatchState {
         }
     }
 
-    /// Records `observation` and returns what is new in it, one alert per merge request.
-    pub(crate) fn observe(
-        &mut self,
-        observation: Observation,
-        me: UserId,
-        now_ms: u64,
-    ) -> Vec<Alert> {
-        let mut news: BTreeMap<MrId, Alert> = BTreeMap::new();
-        let mut add = |mr: MrRef, found: News| {
-            if !found.is_empty() {
-                news.entry(mr.id)
-                    .or_insert_with(|| Alert {
-                        mr,
-                        news: News::default(),
-                    })
-                    .news
-                    .absorb(found);
-            }
-        };
-        // A merge request unknown until it merged is compared like those opened meanwhile.
-        let newest_before = match &self.authored {
-            Known::Yes(known) => Known::Yes(known.highest_id),
-            Known::No => Known::No,
-        };
-        if let Known::Yes(authored) = observation.authored {
-            for (mr, found) in self.observe_authored(authored, &newest_before, me, now_ms) {
-                add(mr, found);
-            }
-        }
-        if let Known::Yes(merged) = observation.merged {
-            for (mr, found) in self.observe_merges(merged, now_ms) {
-                add(mr, found);
-            }
-        }
-        for (mr, found) in
-            self.observe_last_readings(observation.last_readings, &newest_before, me, now_ms)
-        {
-            add(mr, found);
-        }
-        if let Known::Yes(reviews) = observation.reviews {
-            for (mr, found) in self.observe_reviews(reviews, now_ms) {
-                add(mr, found);
-            }
-        }
-        news.into_values().collect()
-    }
-
-    fn observe_authored(
-        &mut self,
-        listed: Vec<AuthoredMr>,
-        newest_before: &Known<Option<MrId>>,
-        me: UserId,
-        now_ms: u64,
-    ) -> Vec<(MrRef, News)> {
-        let mut known = match std::mem::take(&mut self.authored) {
-            Known::Yes(known) => known,
-            Known::No => AuthoredState::default(),
-        };
-        let found = listed
-            .into_iter()
-            .map(|read| known.observe(read, newest_before, me, now_ms))
-            .collect();
-        known
-            .mrs
-            .retain(|_, entry| is_retained(entry.last_seen_ms, now_ms));
-        self.authored = Known::Yes(known);
-        found
-    }
-
-    fn observe_merges(&mut self, merged: Vec<MergedMr>, now_ms: u64) -> Vec<(MrRef, News)> {
-        let Known::Yes(log) = &mut self.merges else {
-            self.merges = Known::Yes(MergeLog::starting_after(&merged));
-            return Vec::new();
-        };
-        log.record(merged, now_ms)
-            .into_iter()
-            .map(|mr| {
-                let news = News {
-                    merged: true,
-                    ..News::default()
-                };
-                (mr, news)
+    /// The pins `coverage` names and the merge requests they name, as read now or before.
+    fn pinned(&self, coverage: &Coverage, observation: &Observation) -> BTreeSet<MrId> {
+        coverage
+            .pins
+            .iter()
+            .filter_map(|pin| match observation.pins.get(pin) {
+                Some(Known::Yes(pinned)) => Some(pinned.mr.id),
+                _ => self.targets.pins.get(pin).copied(),
             })
             .collect()
     }
 
-    /// What came to merged merge requests between the scan before and their merge.
-    fn observe_last_readings(
+    /// Whether `observation` reads anything for the first time, hence silently: the user's own
+    /// merge requests or review requests, a project followed for everyone, or a pin.
+    pub(crate) fn is_first_reading(&self, observation: &Observation) -> bool {
+        let new_project = observation.projects.iter().any(|(project, listed)| {
+            listed.is_known() && !self.targets.projects.contains_key(project)
+        });
+        let new_pin = observation
+            .pins
+            .iter()
+            .any(|(pin, read)| read.is_known() && !self.targets.pins.contains_key(pin));
+        !(self.authored.is_known() && self.reviews.is_known()) || new_project || new_pin
+    }
+
+    pub(crate) fn counts(
+        &self,
+        coverage: &Coverage,
+        observation: &Observation,
+        me: UserId,
+    ) -> Counts {
+        let listed = |listing: &Known<Vec<OpenMr>>| match listing {
+            Known::Yes(listed) => listed.clone(),
+            Known::No => Vec::new(),
+        };
+        let pinned = self.pinned(coverage, observation);
+        let authored = listed(&observation.authored)
+            .iter()
+            .filter(|open| coverage.personal.covers(open.mr.project_id))
+            .count();
+        let reviews = listed(&observation.reviews)
+            .iter()
+            .filter(|open| {
+                open.author != me
+                    && (coverage.personal.covers(open.mr.project_id)
+                        || pinned.contains(&open.mr.id))
+            })
+            .count();
+        let in_projects = observation
+            .projects
+            .values()
+            .flat_map(listed)
+            .filter(|open| open.author != me)
+            .map(|open| open.mr.id);
+        let in_pins = observation.pins.values().filter_map(|read| match read {
+            Known::Yes(pinned)
+                if pinned.detail.state == Some(MrState::Opened)
+                    && pinned.detail.author != Some(me) =>
+            {
+                Some(pinned.mr.id)
+            }
+            _ => None,
+        });
+        let followed: BTreeSet<MrId> = in_projects.chain(in_pins).collect();
+        Counts {
+            authored,
+            reviews,
+            followed: followed.len(),
+        }
+    }
+
+    /// What to read of each merge request the listings of `observation` brought, the filters of
+    /// `coverage` applied first: nothing is read of a merge request outside them.
+    pub(crate) fn plan(
+        &self,
+        coverage: &Coverage,
+        observation: &Observation,
+        me: UserId,
+    ) -> Vec<Planned> {
+        let mut plan: BTreeMap<MrId, Planned> = BTreeMap::new();
+        let mut add = |mr: &MrRef, author: Option<UserId>, detail: Option<&MrDetail>, activity| {
+            let planned = plan.entry(mr.id).or_insert_with(|| Planned {
+                mr: mr.clone(),
+                author,
+                detail: None,
+                activity: false,
+            });
+            planned.activity |= activity;
+            planned.author = planned.author.or(author);
+            if let Some(detail) = detail {
+                planned.detail = Some(detail.clone());
+            }
+        };
+        if let Known::Yes(listed) = &observation.authored {
+            for open in listed {
+                if coverage.personal.covers(open.mr.project_id) {
+                    add(&open.mr, Some(open.author), None, true);
+                }
+            }
+        }
+        let merged = match &observation.merged {
+            Known::Yes(listed) => self.merged_to_read(listed),
+            Known::No => self.merged_to_read(&[]),
+        };
+        for mr in merged {
+            if coverage.personal.covers(mr.project_id) {
+                add(&mr, Some(me), None, true);
+            }
+        }
+        for listed in observation.projects.values() {
+            if let Known::Yes(listed) = listed {
+                for open in listed {
+                    add(&open.mr, Some(open.author), None, true);
+                }
+            }
+        }
+        // Gone from the listing of a followed project: read once more to learn why.
+        for (id, entry) in &self.watched {
+            let Some(mr) = &entry.mr else {
+                continue;
+            };
+            if entry.sources.iter().any(|source| {
+                matches!(source, Source::Project(project)
+                    if is_listed_without(observation.projects.get(project), *id))
+            }) {
+                add(mr, None, None, true);
+            }
+        }
+        for pinned in observation.pins.values() {
+            if let Known::Yes(pinned) = pinned {
+                let known = self.watched.get(&pinned.mr.id);
+                let is_settled = match pinned.detail.state {
+                    Some(MrState::Closed) => true,
+                    Some(MrState::Merged) => {
+                        known.is_none_or(|entry| entry.state == Known::Yes(MrState::Merged))
+                    }
+                    _ => false,
+                };
+                if !is_settled {
+                    add(&pinned.mr, pinned.detail.author, Some(&pinned.detail), true);
+                }
+            }
+        }
+        if let Known::Yes(listed) = &observation.reviews {
+            let pinned = self.pinned(coverage, observation);
+            for open in listed {
+                let is_reached =
+                    coverage.personal.covers(open.mr.project_id) || pinned.contains(&open.mr.id);
+                // A review the user asked of themselves is on a merge request already watched.
+                if is_reached && open.author != me {
+                    add(&open.mr, Some(open.author), None, false);
+                }
+            }
+        }
+        plan.into_values().collect()
+    }
+
+    /// Records `observation` and returns what is new in it, one alert per merge request.
+    pub(crate) fn observe(
         &mut self,
-        readings: Vec<AuthoredMr>,
-        newest_before: &Known<Option<MrId>>,
+        observation: Observation,
+        coverage: &Coverage,
         me: UserId,
         now_ms: u64,
-    ) -> Vec<(MrRef, News)> {
-        let mut found = Vec::new();
-        for read in readings {
-            if read.is_whole()
-                && let Known::Yes(log) = &mut self.merges
-            {
-                log.finish(read.mr.id);
+    ) -> Vec<Alert> {
+        let pinned = self.pinned(coverage, &observation);
+        let Observation {
+            authored,
+            reviews,
+            merged,
+            projects,
+            pins,
+            readings,
+        } = observation;
+        let mut news = Gathered::default();
+        // A merge request unknown until it merged is compared like those opened meanwhile.
+        let authored_before = self.authored.clone();
+        let merged_before: BTreeSet<MrId> = self
+            .watched
+            .iter()
+            .filter(|(_, entry)| entry.state == Known::Yes(MrState::Merged))
+            .map(|(id, _)| *id)
+            .collect();
+
+        self.follow(
+            authored,
+            &projects,
+            pins,
+            coverage,
+            &pinned,
+            &authored_before,
+            now_ms,
+        );
+
+        let merged_now = self.record_merges(merged, now_ms);
+        let mut concluded = BTreeMap::new();
+        let mut reviewers = BTreeMap::new();
+        for reading in readings {
+            reviewers.insert(reading.mr.id, reading.reviewers.clone());
+            if !reading.activity {
+                continue;
             }
-            // Without a listing of open ones there is nothing to compare with.
-            if let Known::Yes(known) = &mut self.authored {
-                found.push(known.observe(read, newest_before, me, now_ms));
+            if let Some(state) = reading.detail.as_ref().ok().and_then(|detail| detail.state) {
+                concluded.insert(reading.mr.id, state);
+            }
+            let is_new = is_above(&authored_before, reading.mr.id);
+            let (mr, found, own) = self.observe_reading(reading, is_new, me, now_ms);
+            news.add(mr, found, own);
+        }
+        for mr in merged_now {
+            if coverage.personal.covers(mr.project_id) && !merged_before.contains(&mr.id) {
+                let is_new = is_above(&authored_before, mr.id);
+                let entry = self.watched.entry(mr.id).or_insert_with(|| {
+                    let mut entry = if is_new {
+                        WatchedMr::empty(now_ms)
+                    } else {
+                        WatchedMr::unread(now_ms)
+                    };
+                    entry.sources = only_mine();
+                    entry.mr = Some(mr.clone());
+                    entry
+                });
+                entry.state = Known::Yes(MrState::Merged);
+                let found = News {
+                    merged: true,
+                    ..News::default()
+                };
+                news.add(mr, found, true);
             }
         }
         if let Known::Yes(log) = &mut self.merges {
             log.give_up_late_readings(now_ms);
         }
-        found
+        self.see_departures(&projects, &concluded, now_ms);
+        if let Known::Yes(listed) = reviews {
+            for (mr, found) in
+                self.observe_reviews(listed, &reviewers, coverage, &pinned, me, now_ms)
+            {
+                news.add(mr, found, true);
+            }
+        }
+        // What nothing brings any more is forgotten, so naming its target again starts silently.
+        self.watched.retain(|_, entry| {
+            !entry.sources.is_empty() && is_retained(entry.last_seen_ms, now_ms)
+        });
+        news.0.into_values().collect()
     }
 
-    fn observe_reviews(&mut self, listed: Vec<ReviewRequest>, now_ms: u64) -> Vec<(MrRef, News)> {
+    /// Records the targets of `coverage` and watches what the listings and pins bring, forgetting
+    /// what nothing brings any more.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one observation, taken apart once by its caller"
+    )]
+    fn follow(
+        &mut self,
+        authored: Known<Vec<OpenMr>>,
+        projects: &BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
+        pins: BTreeMap<Pin, Known<PinnedMr>>,
+        coverage: &Coverage,
+        pinned: &BTreeSet<MrId>,
+        authored_before: &Known<Option<MrId>>,
+        now_ms: u64,
+    ) {
+        self.targets
+            .projects
+            .retain(|project, _| coverage.everyone.contains_key(project));
+        self.targets
+            .pins
+            .retain(|pin, _| coverage.pins.contains(pin));
+        for (pin, read) in &pins {
+            if let Known::Yes(pinned) = read {
+                self.targets.pins.insert(pin.clone(), pinned.mr.id);
+            }
+        }
+        // A closed pin is not read further; its reading tells its state all the same.
+        let closed_pins: Vec<MrId> = pins
+            .values()
+            .filter_map(|read| match read {
+                Known::Yes(pinned) if pinned.detail.state == Some(MrState::Closed) => {
+                    Some(pinned.mr.id)
+                }
+                _ => None,
+            })
+            .collect();
+        let brought = self.bring(authored, projects, pins, coverage, authored_before);
+        self.forget_unbrought(coverage, pinned, &brought);
+        for (id, found) in brought {
+            let entry = self.watched.entry(id).or_insert_with(|| {
+                if found.is_new {
+                    WatchedMr::empty(now_ms)
+                } else {
+                    WatchedMr::unread(now_ms)
+                }
+            });
+            entry.sources.extend(found.sources);
+            entry.mr = Some(found.mr);
+            entry.last_seen_ms = now_ms;
+            // So a merge after a first reading that failed is still news.
+            if found.is_open {
+                entry.observe_state(MrState::Opened);
+            }
+        }
+        for id in closed_pins {
+            if let Some(entry) = self.watched.get_mut(&id) {
+                entry.observe_state(MrState::Closed);
+            }
+        }
+    }
+
+    /// The merge requests the listings hold within `coverage`, and what brings each. Records the
+    /// newest of each listing.
+    fn bring(
+        &mut self,
+        authored: Known<Vec<OpenMr>>,
+        projects: &BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
+        pins: BTreeMap<Pin, Known<PinnedMr>>,
+        coverage: &Coverage,
+        authored_before: &Known<Option<MrId>>,
+    ) -> BTreeMap<MrId, Brought> {
+        let mut brought: BTreeMap<MrId, Brought> = BTreeMap::new();
+        let mut bring = |mr: &MrRef, source: Source, is_new: bool| {
+            let found = brought.entry(mr.id).or_insert_with(|| Brought {
+                mr: mr.clone(),
+                sources: BTreeSet::new(),
+                is_new: false,
+                is_open: false,
+            });
+            found.sources.insert(source);
+            found.is_new |= is_new;
+            // A pin's reading tells its state itself; a listing of open ones tells it is open.
+            found.is_open |= source != Source::Pin;
+        };
+        if let Known::Yes(listed) = authored {
+            // Those outside the coverage count too: when it widens, they are not new.
+            let newest = listed.iter().map(|open| open.mr.id).max();
+            let before = match authored_before {
+                Known::Yes(newest) => *newest,
+                Known::No => None,
+            };
+            self.authored = Known::Yes(before.max(newest));
+            for open in &listed {
+                if coverage.personal.covers(open.mr.project_id) {
+                    bring(
+                        &open.mr,
+                        Source::Mine,
+                        is_above(authored_before, open.mr.id),
+                    );
+                }
+            }
+        }
+        for (project, listed) in projects {
+            let Known::Yes(listed) = listed else {
+                continue;
+            };
+            if !coverage.everyone.contains_key(project) {
+                continue;
+            }
+            let before = self.targets.projects.get(project).copied();
+            for open in listed {
+                let is_new = matches!(before, Some(newest) if Some(open.mr.id) > newest);
+                bring(&open.mr, Source::Project(*project), is_new);
+            }
+            let newest = listed.iter().map(|open| open.mr.id).max();
+            self.targets
+                .projects
+                .insert(*project, before.flatten().max(newest));
+        }
+        for read in pins.into_values() {
+            if let Known::Yes(pinned) = read {
+                bring(&pinned.mr, Source::Pin, false);
+            }
+        }
+        brought
+    }
+
+    /// Drops the sources that `coverage` no longer names.
+    fn forget_unbrought(
+        &mut self,
+        coverage: &Coverage,
+        pinned: &BTreeSet<MrId>,
+        brought: &BTreeMap<MrId, Brought>,
+    ) {
+        for (id, entry) in &mut self.watched {
+            if let Some(found) = brought.get(id) {
+                entry.mr = Some(found.mr.clone());
+            }
+            let project = entry.mr.as_ref().map(|mr| mr.project_id);
+            entry.sources.retain(|source| match source {
+                // Format 3 kept no project: such a merge request stays while the user is followed
+                // everywhere, and comes back with one when it is listed.
+                Source::Mine => project.map_or(coverage.personal == Reach::Everywhere, |project| {
+                    coverage.personal.covers(project)
+                }),
+                Source::Project(project) => coverage.everyone.contains_key(project),
+                Source::Pin => pinned.contains(id),
+            });
+        }
+    }
+
+    /// Records the merges just listed, all of them, and returns the new ones.
+    fn record_merges(&mut self, merged: Known<Vec<MergedMr>>, now_ms: u64) -> Vec<MrRef> {
+        let Known::Yes(merged) = merged else {
+            return Vec::new();
+        };
+        match &mut self.merges {
+            Known::Yes(log) => log.record(merged, now_ms),
+            Known::No => {
+                self.merges = Known::Yes(MergeLog::starting_after(&merged));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Compares one reading with what was known. `is_new` tells whether a merge request the
+    /// watch does not know yet is the user's and newer than the last listing of theirs.
+    fn observe_reading(
+        &mut self,
+        reading: Reading,
+        is_new: bool,
+        me: UserId,
+        now_ms: u64,
+    ) -> (MrRef, News, bool) {
+        if reading.is_whole()
+            && let Known::Yes(log) = &mut self.merges
+        {
+            log.finish(reading.mr.id);
+        }
+        let author = reading.author();
+        // Only a last reading of a merge of the user's can name a merge request not watched yet.
+        let entry = self.watched.entry(reading.mr.id).or_insert_with(|| {
+            let mut entry = if is_new {
+                WatchedMr::empty(now_ms)
+            } else {
+                WatchedMr::unread(now_ms)
+            };
+            entry.sources = only_mine();
+            entry
+        });
+        entry.mr = Some(reading.mr.clone());
+        let own = entry.sources.contains(&Source::Mine) || author == Some(me);
+        let Reading {
+            mr,
+            detail,
+            notes,
+            approvals,
+            reviewers,
+            ..
+        } = reading;
+        let mut news = News::default();
+        if let Known::Yes(notes) = notes {
+            news.comments = entry.observe_notes(&notes, me);
+        }
+        if let Known::Yes(detail) = detail {
+            news.failed_pipeline = entry.observe_pipeline(detail.pipeline);
+            if let Some(conflict) = detail.conflict {
+                news.conflict = entry.observe_conflict(conflict);
+            }
+            if let Some(state) = detail.state {
+                news.merged = entry.observe_state(state);
+            }
+        }
+        if let Known::Yes(mut approvals) = approvals {
+            // The user's own approval is news only on their own merge request.
+            if !own {
+                approvals.retain(|approval| approval.approver != me);
+            }
+            news.approvals = entry.observe_approvals(&approvals);
+        }
+        if let Known::Yes(reviewers) = reviewers {
+            let asking = reviewers
+                .iter()
+                .filter(|reviewer| reviewer.requests_changes && reviewer.user != me)
+                .map(|reviewer| reviewer.user)
+                .collect();
+            news.changes_requested = entry.observe_changes_requested(&asking);
+        }
+        (mr, news, own)
+    }
+
+    /// A merge request gone from the listing of a followed project leaves it once a reading
+    /// told why, or after a day of failed readings.
+    fn see_departures(
+        &mut self,
+        projects: &BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
+        concluded: &BTreeMap<MrId, MrState>,
+        now_ms: u64,
+    ) {
+        for (id, entry) in &mut self.watched {
+            let is_told = concluded.contains_key(id);
+            let is_late = now_ms.saturating_sub(entry.last_seen_ms) >= DEPARTURE_MS;
+            entry.sources.retain(|source| match source {
+                Source::Project(project) => {
+                    !(is_listed_without(projects.get(project), *id) && (is_told || is_late))
+                }
+                Source::Mine | Source::Pin => true,
+            });
+        }
+    }
+
+    fn observe_reviews(
+        &mut self,
+        listed: Vec<OpenMr>,
+        readings: &BTreeMap<MrId, Known<Vec<Reviewer>>>,
+        coverage: &Coverage,
+        pinned: &BTreeSet<MrId>,
+        me: UserId,
+        now_ms: u64,
+    ) -> Vec<(MrRef, News)> {
+        let reached = Reached {
+            reach: coverage.personal.clone(),
+            pins: pinned.clone(),
+        };
+        let reached_before = std::mem::replace(&mut self.targets.reviewed, reached.clone());
         let (mut known, is_baseline) = match std::mem::take(&mut self.reviews) {
             Known::Yes(known) => (known, false),
             Known::No => (BTreeMap::new(), true),
         };
-        let listed: BTreeMap<MrId, ReviewRequest> = listed
+        let listed: BTreeMap<MrId, OpenMr> = listed
             .into_iter()
-            .map(|request| (request.open.mr.id, request))
+            .filter(|open| open.author != me && reached.holds(&open.mr))
+            .map(|open| (open.mr.id, open))
             .collect();
+        known.retain(|_, entry| entry.mr.as_ref().is_none_or(|mr| reached.holds(mr)));
         for (id, entry) in &mut known {
             entry.requested &= listed.contains_key(id);
         }
         let mut found = Vec::new();
-        for (id, ReviewRequest { open, progress }) in listed {
+        for (id, open) in listed {
+            let progress = match readings.get(&id) {
+                Some(Known::Yes(reviewers)) => reviewers
+                    .iter()
+                    .find(|reviewer| reviewer.user == me)
+                    .map_or(Known::No, |reviewer| Known::Yes(reviewer.progress)),
+                Some(Known::No) | None => Known::No,
+            };
+            // What a newly named target holds is history.
+            let is_history = is_baseline || !reached_before.holds(&open.mr);
             let entry = known.entry(id).or_insert_with(|| ReviewState {
-                requested: is_baseline,
+                requested: is_history,
                 progress: Known::No,
+                mr: None,
                 last_seen_ms: now_ms,
             });
             let submitted_before = entry.progress == Known::Yes(ReviewProgress::Submitted);
             let asked_again = submitted_before && progress == Known::Yes(ReviewProgress::Awaiting);
-            let review_request = (!entry.requested || asked_again).then_some(if submitted_before {
+            let is_news = !is_history && (!entry.requested || asked_again);
+            let review_request = is_news.then_some(if submitted_before {
                 ReviewRequestKind::Again
             } else {
                 ReviewRequestKind::First
             });
             entry.requested = true;
             entry.last_seen_ms = now_ms;
+            entry.mr = Some(open.mr.clone());
             if progress.is_known() {
                 entry.progress = progress;
             }
@@ -361,55 +943,74 @@ impl WatchState {
         self.reviews = Known::Yes(known);
         found
     }
-}
 
-impl AuthoredState {
-    /// Compares one reading with the one before. `newest_before` is the newest merge request of the
-    /// previous scans, when there were any.
-    fn observe(
-        &mut self,
-        read: AuthoredMr,
-        newest_before: &Known<Option<MrId>>,
-        me: UserId,
-        now_ms: u64,
-    ) -> (MrRef, News) {
-        let AuthoredMr {
-            mr,
-            notes,
-            pipeline,
-            approvals,
-        } = read;
-        let is_new = matches!(newest_before, Known::Yes(newest) if Some(mr.id) > *newest);
-        let entry = self.mrs.entry(mr.id).or_insert_with(|| {
-            if is_new {
-                AuthoredMrState::empty(now_ms)
-            } else {
-                AuthoredMrState::unread(now_ms)
+    /// The merge requests a listing or pin held at the scan of `now_ms` and that need the user,
+    /// at most [`ATTENTION_LIMIT`], oldest first.
+    pub(crate) fn attention(&self, now_ms: u64) -> Vec<Attention> {
+        let mut found: BTreeMap<MrId, Attention> = BTreeMap::new();
+        if let Known::Yes(reviews) = &self.reviews {
+            for entry in reviews.values() {
+                let is_awaited = entry.requested
+                    && entry.last_seen_ms == now_ms
+                    && entry.progress != Known::Yes(ReviewProgress::Submitted);
+                if let (true, Some(mr)) = (is_awaited, &entry.mr) {
+                    found
+                        .entry(mr.id)
+                        .or_insert_with(|| Attention {
+                            mr: mr.clone(),
+                            problems: Vec::new(),
+                        })
+                        .problems
+                        .push(Problem::ReviewAwaited);
+                }
             }
-        });
-        entry.last_seen_ms = now_ms;
-        let mut news = News::default();
-        if let Known::Yes(notes) = notes {
-            news.comments = entry.observe_notes(&notes, me);
         }
-        if let Known::Yes(pipeline) = pipeline {
-            news.failed_pipeline = entry.observe_pipeline(pipeline);
+        for entry in self.watched.values() {
+            let Some(mr) = &entry.mr else {
+                continue;
+            };
+            let is_open = matches!(entry.state, Known::Yes(MrState::Opened) | Known::No);
+            if entry.last_seen_ms != now_ms || !is_open {
+                continue;
+            }
+            let problems = entry.problems();
+            if !problems.is_empty() {
+                found
+                    .entry(mr.id)
+                    .or_insert_with(|| Attention {
+                        mr: mr.clone(),
+                        problems: Vec::new(),
+                    })
+                    .problems
+                    .extend(problems);
+            }
         }
-        if let Known::Yes(approvals) = approvals {
-            news.approvals = entry.observe_approvals(&approvals);
-        }
-        self.highest_id = self.highest_id.max(Some(mr.id));
-        (mr, news)
+        found.into_values().take(ATTENTION_LIMIT).collect()
     }
 }
 
-impl AuthoredMrState {
+/// Whether `listing` succeeded and does not hold `id`.
+fn is_listed_without(listing: Option<&Known<Vec<OpenMr>>>, id: MrId) -> bool {
+    matches!(listing, Some(Known::Yes(listed)) if listed.iter().all(|open| open.mr.id != id))
+}
+
+/// Whether `id` is above the newest of a listing that succeeded.
+fn is_above(newest: &Known<Option<MrId>>, id: MrId) -> bool {
+    matches!(newest, Known::Yes(newest) if Some(id) > *newest)
+}
+
+impl WatchedMr {
     /// Everything read on it will be news.
     fn empty(now_ms: u64) -> Self {
         Self {
+            mr: None,
+            sources: BTreeSet::new(),
             notes: Known::Yes(BTreeSet::new()),
             pipeline: Known::Yes(None),
             approvals: Known::Yes(BTreeMap::new()),
+            conflict: Known::Yes(false),
+            changes_requested: Known::Yes(BTreeSet::new()),
+            state: Known::Yes(MrState::Opened),
             last_seen_ms: now_ms,
         }
     }
@@ -417,11 +1018,34 @@ impl AuthoredMrState {
     /// The first reading of everything will be silent.
     fn unread(now_ms: u64) -> Self {
         Self {
+            mr: None,
+            sources: BTreeSet::new(),
             notes: Known::No,
             pipeline: Known::No,
             approvals: Known::No,
+            conflict: Known::No,
+            changes_requested: Known::No,
+            state: Known::No,
             last_seen_ms: now_ms,
         }
+    }
+
+    fn problems(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        if let Known::Yes(asking) = &self.changes_requested
+            && !asking.is_empty()
+        {
+            problems.push(Problem::ChangesRequested(asking.len()));
+        }
+        if let Known::Yes(Some(pipeline)) = &self.pipeline
+            && pipeline.has_failed()
+        {
+            problems.push(Problem::FailedPipeline(pipeline.id));
+        }
+        if self.conflict == Known::Yes(true) {
+            problems.push(Problem::Conflict);
+        }
+        problems
     }
 
     fn observe_notes(&mut self, notes: &[Note], me: UserId) -> NewComments {
@@ -455,6 +1079,33 @@ impl AuthoredMrState {
         let already_failed =
             before.is_some_and(|before| before.id == now.id && before.has_failed());
         (!already_failed).then_some(now.id)
+    }
+
+    /// A conflict is news when GitLab confirms it after confirming there was none. One that
+    /// lasts is not news again; one that comes back after a resolution is.
+    fn observe_conflict(&mut self, conflict: bool) -> bool {
+        let before = std::mem::replace(&mut self.conflict, Known::Yes(conflict));
+        conflict && before == Known::Yes(false)
+    }
+
+    /// A merge is news when it follows a state known to be another. It is final: a late replica
+    /// that still shows the merge request open does not undo it.
+    fn observe_state(&mut self, state: MrState) -> bool {
+        if self.state == Known::Yes(MrState::Merged) {
+            return false;
+        }
+        let was_known = self.state.is_known();
+        self.state = Known::Yes(state);
+        state == MrState::Merged && was_known
+    }
+
+    /// A request for changes is news when its reviewer was not asking for any before.
+    fn observe_changes_requested(&mut self, asking: &BTreeSet<UserId>) -> BTreeSet<UserId> {
+        let before = std::mem::replace(&mut self.changes_requested, Known::Yes(asking.clone()));
+        match before {
+            Known::Yes(before) => asking.difference(&before).copied().collect(),
+            Known::No => BTreeSet::new(),
+        }
     }
 
     /// An approval is news when it is the first of a person or dated after their last one. Those
@@ -500,16 +1151,28 @@ mod tests {
 
     const NOW: u64 = 1_000_000_000_000;
 
+    fn map<T, U>(known: Known<T>, change: impl FnOnce(T) -> U) -> Known<U> {
+        match known {
+            Known::Yes(value) => Known::Yes(change(value)),
+            Known::No => Known::No,
+        }
+    }
+
     const NONE: [u64; 0] = [];
 
     const ME: UserId = UserId(1);
     const ALICE: UserId = UserId(2);
+    const BOB: UserId = UserId(5);
 
     fn mr(id: u64) -> MrRef {
+        in_project(id, 3)
+    }
+
+    fn in_project(id: u64, project: u64) -> MrRef {
         MrRef {
             id: MrId(id),
             iid: MrIid(id),
-            project_id: ProjectId(3),
+            project_id: ProjectId(project),
             link: None,
         }
     }
@@ -529,22 +1192,35 @@ mod tests {
         }
     }
 
-    fn authored(id: u64, notes: &[u64], pipeline: Option<Pipeline>) -> AuthoredMr {
-        AuthoredMr {
+    fn open_detail(author: UserId, pipeline: Option<Pipeline>) -> MrDetail {
+        MrDetail {
+            author: Some(author),
+            state: Some(MrState::Opened),
+            pipeline,
+            conflict: None,
+        }
+    }
+
+    /// A whole reading of an open merge request of the user's.
+    fn authored(id: u64, notes: &[u64], pipeline: Option<Pipeline>) -> Reading {
+        Reading {
             mr: mr(id),
+            author: Some(ME),
+            activity: true,
+            detail: Known::Yes(open_detail(ME, pipeline)),
             notes: Known::Yes(notes.iter().map(|id| note(*id, ALICE)).collect()),
-            pipeline: Known::Yes(pipeline),
             approvals: Known::Yes(Vec::new()),
+            reviewers: Known::Yes(Vec::new()),
         }
     }
 
     /// Approved by each account at a second of a given minute, or at an unknown time.
-    fn approved(id: u64, approvals: &[(u64, Option<u32>)]) -> AuthoredMr {
+    fn approved(id: u64, approvals: &[(u64, Option<u32>)]) -> Reading {
         let approvals = approvals.iter().map(|(approver, second)| Approval {
             approver: UserId(*approver),
             at: second.map(at),
         });
-        AuthoredMr {
+        Reading {
             approvals: Known::Yes(approvals.collect()),
             ..authored(id, &[], None)
         }
@@ -562,48 +1238,103 @@ mod tests {
         }
     }
 
-    fn unread(id: u64) -> AuthoredMr {
-        AuthoredMr {
+    fn unread(id: u64) -> Reading {
+        Reading {
             mr: mr(id),
+            author: Some(ME),
+            activity: true,
+            detail: Known::No,
             notes: Known::No,
-            pipeline: Known::No,
             approvals: Known::No,
+            reviewers: Known::No,
         }
     }
 
-    fn review(id: u64, progress: Known<ReviewProgress>) -> ReviewRequest {
-        ReviewRequest {
-            open: OpenMr {
-                mr: mr(id),
-                author: UserId(5),
-            },
-            progress,
+    /// A merge request of someone else's, read whole, in `project`.
+    fn others(id: u64, project: u64, notes: &[u64]) -> Reading {
+        Reading {
+            mr: in_project(id, project),
+            author: Some(BOB),
+            detail: Known::Yes(open_detail(BOB, None)),
+            ..authored(id, notes, None)
         }
     }
 
-    fn see_authored(state: &mut WatchState, listed: Vec<AuthoredMr>) -> Vec<Alert> {
+    fn with_detail(reading: Reading, change: impl FnOnce(&mut MrDetail)) -> Reading {
+        let detail = map(reading.detail, |mut detail| {
+            change(&mut detail);
+            detail
+        });
+        Reading { detail, ..reading }
+    }
+
+    fn review(id: u64, progress: Known<ReviewProgress>) -> (OpenMr, Reading) {
+        review_in(id, 3, progress)
+    }
+
+    fn review_in(id: u64, project: u64, progress: Known<ReviewProgress>) -> (OpenMr, Reading) {
+        let open = OpenMr {
+            mr: in_project(id, project),
+            author: BOB,
+        };
+        let reading = Reading {
+            mr: open.mr.clone(),
+            author: Some(BOB),
+            activity: false,
+            detail: Known::No,
+            notes: Known::No,
+            approvals: Known::No,
+            reviewers: map(progress, |progress| {
+                vec![Reviewer {
+                    user: ME,
+                    progress,
+                    requests_changes: false,
+                }]
+            }),
+        };
+        (open, reading)
+    }
+
+    fn listing(readings: &[Reading]) -> Vec<OpenMr> {
+        readings
+            .iter()
+            .map(|reading| OpenMr {
+                mr: reading.mr.clone(),
+                author: reading.author.unwrap_or(ME),
+            })
+            .collect()
+    }
+
+    fn see_authored(state: &mut WatchState, listed: Vec<Reading>) -> Vec<Alert> {
         let observation = Observation {
-            authored: Known::Yes(listed),
+            authored: Known::Yes(listing(&listed)),
+            readings: listed,
             ..Observation::default()
         };
-        state.observe(observation, ME, NOW)
+        state.observe(observation, &Coverage::default(), ME, NOW)
     }
 
-    /// A scan that lists open and merged merge requests and reads what it must of the merged ones.
+    /// A scan that lists open and merged merge requests and reads what it must of the merged ones,
+    /// which GitLab says are merged.
     fn see_merged(
         state: &mut WatchState,
-        open: Vec<AuthoredMr>,
+        open: Vec<Reading>,
         merged: Vec<MergedMr>,
-        last_reading: impl Fn(u64) -> AuthoredMr,
+        last_reading: impl Fn(u64) -> Reading,
     ) -> Vec<Alert> {
         let to_read = state.merged_to_read(&merged);
+        let last = to_read.iter().map(|mr| {
+            with_detail(last_reading(mr.id.0), |detail| {
+                detail.state = Some(MrState::Merged);
+            })
+        });
         let observation = Observation {
-            authored: Known::Yes(open),
+            authored: Known::Yes(listing(&open)),
             merged: Known::Yes(merged),
-            last_readings: to_read.iter().map(|mr| last_reading(mr.id.0)).collect(),
+            readings: open.into_iter().chain(last).collect(),
             ..Observation::default()
         };
-        state.observe(observation, ME, NOW)
+        state.observe(observation, &Coverage::default(), ME, NOW)
     }
 
     /// One scan with merge request 10 open and 5 merged before.
@@ -635,12 +1366,14 @@ mod tests {
             .collect()
     }
 
-    fn see_reviews(state: &mut WatchState, listed: Vec<ReviewRequest>) -> Vec<Alert> {
+    fn see_reviews(state: &mut WatchState, listed: Vec<(OpenMr, Reading)>) -> Vec<Alert> {
+        let (listed, readings) = listed.into_iter().unzip();
         let observation = Observation {
             reviews: Known::Yes(listed),
+            readings,
             ..Observation::default()
         };
-        state.observe(observation, ME, NOW)
+        state.observe(observation, &Coverage::default(), ME, NOW)
     }
 
     fn comment_ids(alerts: &[Alert]) -> Vec<u64> {
@@ -654,18 +1387,24 @@ mod tests {
     #[test]
     fn first_reading_is_silent_and_an_identical_one_stays_silent() {
         let mut state = WatchState::default();
-        let observation = || Observation {
-            authored: Known::Yes(vec![AuthoredMr {
+        let observation = || {
+            let (request, progress) = review(20, Known::Yes(ReviewProgress::Awaiting));
+            let mine = Reading {
                 approvals: approved(10, &[(2, Some(1)), (3, None)]).approvals,
                 ..authored(10, &[100, 101], Some(pipeline(7, "failed")))
-            }]),
-            reviews: Known::Yes(vec![review(20, Known::Yes(ReviewProgress::Awaiting))]),
-            merged: Known::Yes(vec![merged(5, 0), merged(6, 1)]),
-            last_readings: Vec::new(),
+            };
+            Observation {
+                authored: Known::Yes(listing(std::slice::from_ref(&mine))),
+                reviews: Known::Yes(vec![request]),
+                merged: Known::Yes(vec![merged(5, 0), merged(6, 1)]),
+                readings: vec![mine, progress],
+                ..Observation::default()
+            }
         };
-        assert_eq!(state.observe(observation(), ME, NOW), []);
+        let coverage = Coverage::default();
+        assert_eq!(state.observe(observation(), &coverage, ME, NOW), []);
         let baseline = state.clone();
-        assert_eq!(state.observe(observation(), ME, NOW), []);
+        assert_eq!(state.observe(observation(), &coverage, ME, NOW), []);
         assert_eq!(state, baseline);
     }
 
@@ -727,6 +1466,7 @@ mod tests {
         assert_eq!(alerts[0].mr.id, MrId(11));
         assert_eq!(alerts[0].news.comments.total, 1);
         assert!(alerts[0].news.failed_pipeline.is_some());
+        assert!(!alerts[0].followed);
     }
 
     #[test]
@@ -789,6 +1529,7 @@ mod tests {
                 .iter()
                 .filter_map(|alert| {
                     let kind = alert.news.review_request?;
+                    assert!(!alert.followed);
                     Some((alert.mr.id.0, kind == ReviewRequestKind::Again))
                 })
                 .collect()
@@ -857,15 +1598,19 @@ mod tests {
         assert_eq!(merges(&alerts), [10]);
         assert_eq!(alerts.len(), 1);
         assert_eq!(see_merged(&mut state, Vec::new(), listed(), last), []);
-        // A listing that still shows it open changes nothing.
+        // A listing that still shows it open changes nothing, now or later.
         let open = vec![authored(10, &[100], None)];
         assert_eq!(see_merged(&mut state, open, listed(), last), []);
+        let read_merged = with_detail(authored(10, &[100], None), |detail| {
+            detail.state = Some(MrState::Merged);
+        });
+        assert_eq!(see_authored(&mut state, vec![read_merged]), []);
     }
 
     #[test]
     fn what_came_just_before_a_merge_travels_with_it() {
         let mut state = after_merge_baseline();
-        let last = |id| AuthoredMr {
+        let last = |id| Reading {
             notes: Known::Yes(vec![note(100, ALICE), note(101, ALICE)]),
             ..approved(id, &[(2, Some(20))])
         };
@@ -897,10 +1642,10 @@ mod tests {
             let readings = to_read.iter().map(|mr| authored(mr.id.0, &[1], None));
             let observation = Observation {
                 merged: Known::Yes(merged),
-                last_readings: readings.collect(),
+                readings: readings.collect(),
                 ..Observation::default()
             };
-            state.observe(observation, ME, NOW)
+            state.observe(observation, &Coverage::default(), ME, NOW)
         };
         assert_eq!(see(vec![merged(5, 0)]), []);
         let alerts = see(vec![merged(10, 30)]);
@@ -942,7 +1687,11 @@ mod tests {
         see_reviews(&mut state, vec![review(20, Known::No)]);
         let before = state.clone();
 
-        assert_eq!(state.observe(Observation::default(), ME, NOW), []);
+        let coverage = Coverage::default();
+        assert_eq!(
+            state.observe(Observation::default(), &coverage, ME, NOW),
+            []
+        );
         assert_eq!(state, before, "both listings failed");
         assert_eq!(see_authored(&mut state, vec![unread(10), unread(11)]), []);
 
@@ -1036,15 +1785,572 @@ mod tests {
             authored: Known::Yes(Vec::new()),
             ..Observation::default()
         };
-        let remembered = |state: &WatchState| match &state.authored {
-            Known::Yes(known) => known.mrs.len(),
-            Known::No => 0,
-        };
-        state.observe(empty(), ME, NOW + RETENTION_MS);
-        assert_eq!(remembered(&state), 1);
-        state.observe(empty(), ME, NOW + RETENTION_MS + 1);
-        assert_eq!(remembered(&state), 0);
+        let coverage = Coverage::default();
+        state.observe(empty(), &coverage, ME, NOW + RETENTION_MS);
+        assert_eq!(state.watched.len(), 1);
+        state.observe(empty(), &coverage, ME, NOW + RETENTION_MS + 1);
+        assert_eq!(state.watched.len(), 0);
         let reopened = authored(10, &[100, 101], None);
         assert_eq!(see_authored(&mut state, vec![reopened]), [], "new baseline");
+    }
+
+    // Targets: followed projects and pins.
+
+    const FOLLOWED: u64 = 7;
+    const ELSEWHERE: u64 = 9;
+
+    /// The user's own in `mine` (everywhere when `None`), everyone's in `everyone`, and `pins`.
+    fn coverage(mine: Option<&[u64]>, everyone: &[u64], pins: &[&str]) -> Coverage {
+        Coverage {
+            personal: mine.map_or(Reach::Everywhere, |projects| {
+                Reach::Projects(projects.iter().copied().map(ProjectId).collect())
+            }),
+            everyone: everyone
+                .iter()
+                .map(|project| (ProjectId(*project), None))
+                .collect(),
+            pins: pins.iter().map(|pin| pin.parse().unwrap()).collect(),
+        }
+    }
+
+    fn pin_of(id: u64) -> Pin {
+        format!("g/p!{id}").parse().unwrap()
+    }
+
+    fn pinned_reading(reading: &Reading) -> PinnedMr {
+        PinnedMr {
+            mr: reading.mr.clone(),
+            detail: match &reading.detail {
+                Known::Yes(detail) => detail.clone(),
+                Known::No => open_detail(BOB, None),
+            },
+        }
+    }
+
+    /// One scan through `coverage`: the user's own listed in `mine`, the open ones of the
+    /// followed project in `project`, the `pinned` ones read by their pin, at `now`.
+    struct Scan {
+        coverage: Coverage,
+        mine: Known<Vec<Reading>>,
+        project: Known<Vec<Reading>>,
+        pinned: Vec<Reading>,
+        /// Read because a listing no longer holds them.
+        departed: Vec<Reading>,
+        reviews: Option<Vec<(OpenMr, Reading)>>,
+        now: u64,
+    }
+
+    impl Scan {
+        fn through(coverage: Coverage) -> Self {
+            Self {
+                coverage,
+                mine: Known::Yes(Vec::new()),
+                project: Known::No,
+                pinned: Vec::new(),
+                departed: Vec::new(),
+                reviews: None,
+                now: NOW,
+            }
+        }
+
+        /// Plans as the scan does, then hands over only the readings planned.
+        fn run(self, state: &mut WatchState) -> (Vec<Alert>, Vec<Planned>) {
+            let mut readings: Vec<Reading> = Vec::new();
+            let mut observation = Observation {
+                authored: map(self.mine.as_ref(), |listed| listing(listed)),
+                ..Observation::default()
+            };
+            if let Known::Yes(mine) = self.mine {
+                readings.extend(mine);
+            }
+            if self.coverage.everyone.contains_key(&ProjectId(FOLLOWED)) {
+                observation.projects.insert(
+                    ProjectId(FOLLOWED),
+                    map(self.project.as_ref(), |listed| listing(listed)),
+                );
+            }
+            if let Known::Yes(project) = self.project {
+                readings.extend(project);
+            }
+            for reading in self.pinned {
+                observation.pins.insert(
+                    pin_of(reading.mr.id.0),
+                    Known::Yes(pinned_reading(&reading)),
+                );
+                readings.push(reading);
+            }
+            readings.extend(self.departed);
+            if let Some(reviews) = self.reviews {
+                let (listed, progress): (Vec<_>, Vec<_>) = reviews.into_iter().unzip();
+                observation.reviews = Known::Yes(listed);
+                readings.extend(progress);
+            }
+            let plan = state.plan(&self.coverage, &observation, ME);
+            // The first reading given for a merge request stands for all.
+            let mut by_id: BTreeMap<MrId, Reading> = BTreeMap::new();
+            for reading in readings {
+                by_id.entry(reading.mr.id).or_insert(reading);
+            }
+            observation.readings = plan
+                .iter()
+                .filter_map(|planned| {
+                    let mut reading = by_id.remove(&planned.mr.id)?;
+                    reading.activity = planned.activity;
+                    Some(reading)
+                })
+                .collect();
+            let alerts = state.observe(observation, &self.coverage, ME, self.now);
+            (alerts, plan)
+        }
+    }
+
+    fn planned_ids(plan: &[Planned]) -> Vec<(u64, bool)> {
+        plan.iter()
+            .map(|planned| (planned.mr.id.0, planned.activity))
+            .collect()
+    }
+
+    #[test]
+    fn a_followed_project_is_silent_at_first_then_tells_the_news_of_everyone() {
+        let mut state = WatchState::default();
+        let see = |state: &mut WatchState, listed: Vec<Reading>| {
+            let mut scan = Scan::through(coverage(Some(&[FOLLOWED]), &[FOLLOWED], &[]));
+            scan.project = Known::Yes(listed);
+            scan.run(state).0
+        };
+        let failed = Reading {
+            detail: Known::Yes(open_detail(BOB, Some(pipeline(4, "failed")))),
+            ..others(30, FOLLOWED, &[300])
+        };
+        assert_eq!(see(&mut state, vec![failed]), [], "history");
+
+        let commented = Reading {
+            approvals: Known::Yes(vec![
+                Approval {
+                    approver: ME,
+                    at: Some(at(1)),
+                },
+                Approval {
+                    approver: ALICE,
+                    at: Some(at(2)),
+                },
+            ]),
+            ..others(30, FOLLOWED, &[300, 301])
+        };
+        let new = others(31, FOLLOWED, &[310]);
+        let alerts = see(&mut state, vec![commented, new]);
+        assert_eq!(comment_ids(&alerts), [301, 310]);
+        assert_eq!(approvers(&alerts), [ALICE.0], "not the user's own");
+        assert!(alerts.iter().all(|alert| alert.followed));
+        assert_eq!(see(&mut state, vec![others(30, FOLLOWED, &[300, 301])]), []);
+    }
+
+    #[test]
+    fn the_users_own_count_only_in_the_projects_named() {
+        let mut state = WatchState::default();
+        let elsewhere = || Reading {
+            mr: in_project(12, ELSEWHERE),
+            ..authored(12, &[120], None)
+        };
+        let mut scan = Scan::through(coverage(Some(&[3]), &[], &[]));
+        scan.mine = Known::Yes(vec![authored(10, &[100], None), elsewhere()]);
+        scan.reviews = Some(vec![
+            review(20, Known::Yes(ReviewProgress::Awaiting)),
+            review_in(21, ELSEWHERE, Known::Yes(ReviewProgress::Awaiting)),
+        ]);
+        let (alerts, plan) = scan.run(&mut state);
+        assert_eq!(alerts, []);
+        assert_eq!(planned_ids(&plan), [(10, true), (20, false)]);
+        assert_eq!(
+            state.watched.keys().map(|id| id.0).collect::<Vec<_>>(),
+            [10]
+        );
+    }
+
+    #[test]
+    fn widening_back_to_everywhere_brings_the_rest_silently() {
+        let mut state = WatchState::default();
+        let elsewhere = |notes: &[u64]| Reading {
+            mr: in_project(12, ELSEWHERE),
+            ..authored(12, notes, None)
+        };
+        let request = |id| review_in(id, ELSEWHERE, Known::Yes(ReviewProgress::Awaiting));
+        let mut scan = Scan::through(coverage(None, &[], &[]));
+        scan.mine = Known::Yes(vec![elsewhere(&[120])]);
+        scan.reviews = Some(vec![request(21)]);
+        scan.run(&mut state);
+
+        let mut scan = Scan::through(coverage(Some(&[3]), &[], &[]));
+        scan.mine = Known::Yes(vec![elsewhere(&[120, 121])]);
+        scan.reviews = Some(vec![request(21)]);
+        assert_eq!(scan.run(&mut state).0, []);
+        assert!(state.watched.is_empty(), "forgotten");
+
+        let mut scan = Scan::through(coverage(None, &[], &[]));
+        scan.mine = Known::Yes(vec![elsewhere(&[120, 121, 122])]);
+        scan.reviews = Some(vec![request(21), request(22)]);
+        let (alerts, _) = scan.run(&mut state);
+        assert_eq!(
+            alerts.len(),
+            0,
+            "what came while it was not followed is history"
+        );
+
+        let mut scan = Scan::through(coverage(None, &[], &[]));
+        scan.mine = Known::Yes(vec![elsewhere(&[120, 121, 122, 123])]);
+        scan.reviews = Some(vec![request(21), request(22), request(23)]);
+        let (alerts, _) = scan.run(&mut state);
+        assert_eq!(comment_ids(&alerts), [123]);
+        let asked: Vec<u64> = alerts
+            .iter()
+            .filter(|alert| alert.news.review_request.is_some())
+            .map(|alert| alert.mr.id.0)
+            .collect();
+        assert_eq!(asked, [23]);
+    }
+
+    #[test]
+    fn a_pin_is_watched_wherever_it_is_silent_at_first_and_shown_as_it_stands() {
+        let mut state = WatchState::default();
+        let pinned = |notes: &[u64], conflict: Option<bool>| {
+            with_detail(others(40, ELSEWHERE, notes), |detail| {
+                detail.pipeline = Some(pipeline(6, "failed"));
+                detail.conflict = conflict;
+            })
+        };
+        let see = |state: &mut WatchState, reading: Reading| {
+            let mut scan = Scan::through(coverage(Some(&[3]), &[], &["g/p!40"]));
+            scan.pinned = vec![reading];
+            scan.run(state)
+        };
+        let (alerts, plan) = see(&mut state, pinned(&[400], Some(true)));
+        assert_eq!(alerts, [], "a new target is history");
+        assert_eq!(planned_ids(&plan), [(40, true)]);
+        assert_eq!(
+            plan[0].detail.as_ref().map(|detail| detail.conflict),
+            Some(Some(true)),
+            "the pin's own reading is reused"
+        );
+        let attention = state.attention(NOW);
+        assert_eq!(attention.len(), 1);
+        assert_eq!(
+            attention[0].problems,
+            [Problem::FailedPipeline(PipelineId(6)), Problem::Conflict]
+        );
+
+        let (alerts, _) = see(&mut state, pinned(&[400, 401], None));
+        assert_eq!(comment_ids(&alerts), [401]);
+        assert!(alerts[0].followed);
+        assert!(
+            !alerts[0].news.conflict,
+            "an unchecked state resolves nothing"
+        );
+        assert_eq!(state.attention(NOW).len(), 1);
+    }
+
+    #[test]
+    fn a_conflict_is_news_when_confirmed_and_again_after_a_resolution() {
+        let mut state = WatchState::default();
+        let mut see = |conflict: Option<bool>| -> bool {
+            let reading = with_detail(authored(10, &[], None), |detail| {
+                detail.conflict = conflict;
+            });
+            see_authored(&mut state, vec![reading])
+                .first()
+                .is_some_and(|alert| alert.news.conflict)
+        };
+        assert!(!see(Some(true)), "baseline");
+        assert!(!see(Some(true)), "it lasts");
+        assert!(!see(None), "unchecked");
+        assert!(!see(Some(true)), "still the same");
+        assert!(!see(Some(false)), "resolved");
+        assert!(!see(None));
+        assert!(see(Some(true)), "back");
+        assert!(!see(Some(true)));
+    }
+
+    #[test]
+    fn a_request_for_changes_is_news_once_per_reviewer_until_they_review_again() {
+        let mut state = WatchState::default();
+        let mut see = |asking: &[UserId]| -> Vec<u64> {
+            let reviewers = [ALICE, BOB, ME].map(|user| Reviewer {
+                user,
+                progress: ReviewProgress::Submitted,
+                requests_changes: asking.contains(&user),
+            });
+            let reading = Reading {
+                reviewers: Known::Yes(reviewers.into()),
+                ..authored(10, &[], None)
+            };
+            see_authored(&mut state, vec![reading])
+                .iter()
+                .flat_map(|alert| &alert.news.changes_requested)
+                .map(|user| user.0)
+                .collect()
+        };
+        assert_eq!(see(&[ALICE]), NONE, "baseline");
+        assert_eq!(see(&[ALICE, BOB, ME]), [BOB.0], "not the user's own");
+        assert_eq!(see(&[ALICE, BOB]), NONE, "it lasts");
+        assert_eq!(see(&[BOB]), NONE, "Alice reviewed again");
+        assert_eq!(see(&[ALICE, BOB]), [ALICE.0], "and asks again");
+    }
+
+    #[test]
+    fn removing_a_pin_forgets_it_and_pinning_it_again_starts_silently() {
+        let mut state = WatchState::default();
+        let pinned = |notes: &[u64]| others(40, ELSEWHERE, notes);
+        let see = |state: &mut WatchState, pins: &[&str], reading: Reading| {
+            let mut scan = Scan::through(coverage(None, &[], pins));
+            if !pins.is_empty() {
+                scan.pinned = vec![reading];
+            }
+            scan.run(state).0
+        };
+        assert_eq!(see(&mut state, &["g/p!40"], pinned(&[400])), []);
+        assert_eq!(state.watched.len(), 1);
+        assert_eq!(see(&mut state, &[], pinned(&[400, 401])), []);
+        assert!(state.watched.is_empty());
+        assert_eq!(see(&mut state, &["g/p!40"], pinned(&[400, 401, 402])), []);
+        let alerts = see(&mut state, &["g/p!40"], pinned(&[400, 401, 402, 403]));
+        assert_eq!(comment_ids(&alerts), [403]);
+    }
+
+    #[test]
+    fn a_merge_request_brought_three_times_is_read_once_and_told_once() {
+        let mut state = WatchState::default();
+        let mine = |notes: &[u64]| Reading {
+            mr: in_project(10, FOLLOWED),
+            ..authored(10, notes, None)
+        };
+        let see = |state: &mut WatchState, notes: &[u64]| {
+            let mut scan = Scan::through(coverage(Some(&[FOLLOWED]), &[FOLLOWED], &["g/p!10"]));
+            scan.mine = Known::Yes(vec![mine(notes)]);
+            scan.project = Known::Yes(vec![mine(notes)]);
+            scan.pinned = vec![mine(notes)];
+            scan.reviews = Some(Vec::new());
+            scan.run(state)
+        };
+        let (alerts, plan) = see(&mut state, &[100]);
+        assert_eq!((alerts, planned_ids(&plan)), (vec![], vec![(10, true)]));
+        let (alerts, _) = see(&mut state, &[100, 101]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(comment_ids(&alerts), [101]);
+        assert!(!alerts[0].followed, "the user's own");
+        let sources: Vec<Source> = state.watched[&MrId(10)].sources.iter().copied().collect();
+        assert_eq!(
+            sources,
+            [
+                Source::Mine,
+                Source::Project(ProjectId(FOLLOWED)),
+                Source::Pin
+            ]
+        );
+    }
+
+    #[test]
+    fn a_followed_merge_request_that_leaves_is_read_once_more_to_tell_a_merge() {
+        let mut state = WatchState::default();
+        let see = |state: &mut WatchState, listed: Vec<Reading>, departed: Vec<Reading>| {
+            let mut scan = Scan::through(coverage(Some(&[FOLLOWED]), &[FOLLOWED], &[]));
+            scan.project = Known::Yes(listed);
+            scan.departed = departed;
+            scan.run(state)
+        };
+        let open = |id| others(id, FOLLOWED, &[]);
+        let gone = |id, state| {
+            with_detail(others(id, FOLLOWED, &[id * 10]), |detail| {
+                detail.state = Some(state);
+            })
+        };
+        see(&mut state, vec![open(30), open(31), open(32)], Vec::new());
+        see(&mut state, vec![open(30), open(31), open(32)], Vec::new());
+
+        let departed = vec![
+            gone(30, MrState::Merged),
+            gone(31, MrState::Closed),
+            gone(32, MrState::Opened),
+        ];
+        let (alerts, plan) = see(&mut state, Vec::new(), departed);
+        assert_eq!(planned_ids(&plan), [(30, true), (31, true), (32, true)]);
+        assert_eq!(merges(&alerts), [30]);
+        assert_eq!(comment_ids(&alerts), [300, 310, 320]);
+        assert!(state.watched.is_empty(), "each left the project");
+
+        let (alerts, plan) = see(&mut state, Vec::new(), Vec::new());
+        assert_eq!((alerts, plan), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_followed_merge_request_never_read_whole_still_tells_its_merge() {
+        let mut state = WatchState::default();
+        let see = |state: &mut WatchState, listed: Vec<Reading>, departed: Vec<Reading>| {
+            let mut scan = Scan::through(coverage(Some(&[FOLLOWED]), &[FOLLOWED], &[]));
+            scan.project = Known::Yes(listed);
+            scan.departed = departed;
+            scan.run(state).0
+        };
+        let failing = || Reading {
+            mr: in_project(30, FOLLOWED),
+            author: Some(BOB),
+            ..unread(30)
+        };
+        assert_eq!(
+            see(&mut state, vec![failing()], Vec::new()),
+            [],
+            "a baseline, unread"
+        );
+        let merged = with_detail(others(30, FOLLOWED, &[]), |detail| {
+            detail.state = Some(MrState::Merged);
+        });
+        assert_eq!(merges(&see(&mut state, Vec::new(), vec![merged])), [30]);
+    }
+
+    #[test]
+    fn a_departure_that_cannot_be_read_is_tried_for_a_day() {
+        let mut state = WatchState::default();
+        let see = |state: &mut WatchState, listed: Vec<Reading>, departed: Vec<Reading>, now| {
+            let mut scan = Scan::through(coverage(Some(&[FOLLOWED]), &[FOLLOWED], &[]));
+            scan.project = Known::Yes(listed);
+            scan.departed = departed;
+            scan.now = now;
+            scan.run(state)
+        };
+        let failing = || Reading {
+            mr: in_project(30, FOLLOWED),
+            ..unread(30)
+        };
+        see(&mut state, vec![others(30, FOLLOWED, &[])], Vec::new(), NOW);
+        let (_, plan) = see(&mut state, Vec::new(), vec![failing()], NOW + 1);
+        assert_eq!(planned_ids(&plan), [(30, true)]);
+        assert_eq!(state.watched.len(), 1);
+        see(&mut state, Vec::new(), vec![failing()], NOW + DEPARTURE_MS);
+        assert!(state.watched.is_empty());
+    }
+
+    #[test]
+    fn a_merge_told_by_a_pin_is_not_told_again_by_the_log_of_merges() {
+        let mut state = WatchState::default();
+        let mine = || authored(10, &[100], None);
+        let mut scan = Scan::through(coverage(None, &[], &["g/p!10"]));
+        scan.mine = Known::Yes(vec![mine()]);
+        scan.pinned = vec![mine()];
+        scan.run(&mut state);
+        let observation = Observation {
+            merged: Known::Yes(vec![merged(5, 0)]),
+            ..Observation::default()
+        };
+        state.observe(observation, &Coverage::default(), ME, NOW);
+
+        let merged_now = with_detail(mine(), |detail| detail.state = Some(MrState::Merged));
+        let mut scan = Scan::through(coverage(None, &[], &["g/p!10"]));
+        scan.pinned = vec![merged_now];
+        let (alerts, _) = scan.run(&mut state);
+        assert_eq!(merges(&alerts), [10]);
+
+        let mut scan = Scan::through(coverage(None, &[], &["g/p!10"]));
+        scan.pinned = vec![with_detail(mine(), |detail| {
+            detail.state = Some(MrState::Merged);
+        })];
+        let (alerts, plan) = scan.run(&mut state);
+        assert_eq!((alerts, plan), (vec![], vec![]), "a merged pin is settled");
+        let observation = Observation {
+            merged: Known::Yes(vec![merged(5, 0), merged(10, 30)]),
+            ..Observation::default()
+        };
+        let alerts = state.observe(observation, &Coverage::default(), ME, NOW);
+        assert_eq!(alerts, []);
+    }
+
+    #[test]
+    fn nothing_is_read_outside_the_coverage_or_of_a_settled_pin() {
+        let mut state = WatchState::default();
+        let closed = with_detail(others(41, ELSEWHERE, &[]), |detail| {
+            detail.state = Some(MrState::Closed);
+        });
+        let merged_before = with_detail(others(42, ELSEWHERE, &[]), |detail| {
+            detail.state = Some(MrState::Merged);
+        });
+        let mut scan = Scan::through(coverage(Some(&[FOLLOWED]), &[], &["g/p!41", "g/p!42"]));
+        scan.mine = Known::Yes(vec![authored(10, &[], None)]);
+        scan.pinned = vec![closed, merged_before];
+        scan.reviews = Some(vec![review_in(21, ELSEWHERE, Known::No)]);
+        let (alerts, plan) = scan.run(&mut state);
+        assert_eq!((alerts, plan), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_review_request_on_a_pin_counts_as_one_reached() {
+        let mut state = WatchState::default();
+        let see = |state: &mut WatchState, progress| {
+            let mut scan = Scan::through(coverage(Some(&[3]), &[], &["g/p!21"]));
+            let (open, reading) = review_in(21, ELSEWHERE, Known::Yes(progress));
+            scan.pinned = vec![Reading {
+                activity: true,
+                detail: Known::Yes(open_detail(BOB, None)),
+                notes: Known::Yes(Vec::new()),
+                approvals: Known::Yes(Vec::new()),
+                ..reading
+            }];
+            scan.reviews = Some(vec![(open, review_in(21, ELSEWHERE, Known::No).1)]);
+            scan.run(state).0
+        };
+        assert_eq!(see(&mut state, ReviewProgress::Awaiting), [], "history");
+        assert_eq!(state.attention(NOW)[0].problems, [Problem::ReviewAwaited]);
+        assert_eq!(see(&mut state, ReviewProgress::Submitted), []);
+        assert_eq!(state.attention(NOW).len(), 0);
+        let alerts = see(&mut state, ReviewProgress::Awaiting);
+        assert_eq!(
+            alerts[0].news.review_request,
+            Some(ReviewRequestKind::Again)
+        );
+        assert!(!alerts[0].followed, "the user is asked");
+    }
+
+    #[test]
+    fn pinning_a_merge_request_merged_before_the_upgrade_tells_no_merge() {
+        let entry: WatchedMr = serde_json::from_value(serde_json::json!({
+            "notes": {"yes": [100]},
+            "pipeline": {"yes": null},
+            "last_seen_ms": NOW
+        }))
+        .unwrap();
+        let mut state = WatchState {
+            authored: Known::Yes(Some(MrId(10))),
+            reviews: Known::Yes(BTreeMap::new()),
+            watched: [(MrId(10), entry)].into(),
+            ..WatchState::default()
+        };
+        let mut scan = Scan::through(coverage(None, &[], &["g/p!10"]));
+        scan.pinned = vec![with_detail(authored(10, &[100], None), |detail| {
+            detail.state = Some(MrState::Merged);
+        })];
+        let (alerts, plan) = scan.run(&mut state);
+        assert_eq!(planned_ids(&plan), [(10, true)], "its state was not known");
+        assert_eq!(alerts, []);
+    }
+
+    #[test]
+    fn a_state_of_format_3_watches_the_users_own_everywhere() {
+        let entry: WatchedMr = serde_json::from_value(serde_json::json!({
+            "notes": {"yes": [100]},
+            "pipeline": {"yes": null},
+            "last_seen_ms": NOW
+        }))
+        .unwrap();
+        assert_eq!(entry.sources, only_mine());
+        assert_eq!(entry.approvals, Known::No);
+        assert_eq!(entry.conflict, Known::No);
+        assert_eq!(entry.state, Known::No);
+        let mut state = WatchState {
+            authored: Known::Yes(Some(MrId(10))),
+            watched: [(MrId(10), entry)].into(),
+            ..WatchState::default()
+        };
+        let reading = with_detail(authored(10, &[100, 101], None), |detail| {
+            detail.conflict = Some(true);
+        });
+        let alerts = see_authored(&mut state, vec![reading]);
+        assert_eq!(comment_ids(&alerts), [101]);
+        assert!(!alerts[0].news.conflict, "a first reading of the conflict");
     }
 }

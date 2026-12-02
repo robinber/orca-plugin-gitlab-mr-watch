@@ -2,6 +2,7 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Engine } from './engine'
 import type { ScanMode, ScanReport, SettingsChange, WatchView } from './protocol'
+import { checkScope, EMPTY_SCOPE, isEmptyScope, type Scope } from './scope'
 import {
   checkHost,
   checkInterval,
@@ -15,6 +16,8 @@ import { NO_HOST, statusBarItem, summary } from './status'
 /** Holds the last scan of each host, newest first. */
 const LAST_SCANS = 'lastScan'
 const KEPT_HOSTS = 8
+/** Holds the scope of each host that has one. */
+const SCOPES = 'scopes'
 const STATUS_BAR_ITEM = 'last-scan'
 /** Leaves Orca time to finish starting. */
 const FIRST_DELAY_MS = 2_000
@@ -28,6 +31,7 @@ export type Service = { stop(): Promise<void> }
 export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise<Service> {
   let settings = await readSettings(orca)
   let lastScans = asReports(await orca.storage.get(LAST_SCANS))
+  let scopes = asScopes(await orca.storage.get(SCOPES))
   let lastDryRun: ScanReport | null = null
   let running: { mode: ScanMode; done: Promise<ScanReport> } | null = null
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -38,10 +42,13 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
   const lastScanOf = (host: string): ScanReport | null =>
     lastScans.find((scan) => scan.host === host) ?? null
 
+  const scopeOf = (host: string): Scope => scopes[host] ?? EMPTY_SCOPE
+
   const view = (): WatchView => ({
     running: running?.mode ?? null,
     nextScanAt,
     ...settings,
+    scope: scopeOf(settings.host),
     lastScan: lastScanOf(settings.host),
     lastDryRun: lastDryRun?.host === settings.host ? lastDryRun : null
   })
@@ -93,7 +100,7 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
     const { host, botId } = settings
     let report: ScanReport
     try {
-      report = await engine.scan({ host, botId, dryRun: mode === 'dryRun' })
+      report = await engine.scan({ host, botId, dryRun: mode === 'dryRun', scope: scopeOf(host) })
     } catch (error) {
       report = failedReport(host, mode, describe(error))
     }
@@ -174,6 +181,32 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
     return view()
   }
 
+  /**
+   * Kept per host, as the engine keeps what it follows. A scope saved for a host the panel no
+   * longer shows would follow what the person did not see, so it is refused.
+   */
+  async function saveScope({ host, scope }: { host: string; scope: Scope }): Promise<WatchView> {
+    if (!settings.host) {
+      throw new Error(`GitLab MR Watch : ${NO_HOST}`)
+    }
+    if (normalizeHost(String(host)) !== settings.host) {
+      throw new Error(
+        "L'hôte GitLab a changé entre-temps : vérifie le périmètre affiché, puis recommence."
+      )
+    }
+    const checked = accepted(checkScope(scope))
+    const next = { ...scopes }
+    if (isEmptyScope(checked)) {
+      delete next[settings.host]
+    } else {
+      next[settings.host] = checked
+    }
+    await orca.storage.set(SCOPES, next)
+    scopes = next
+    show()
+    return view()
+  }
+
   orca.commands.register('scan-now', () => command('live'))
   orca.commands.register('dry-run', () => command('dryRun'))
   orca.panels.handle('watch.get', () => view())
@@ -184,6 +217,7 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
     return view()
   })
   orca.panels.handle('settings.save', saveSettings)
+  orca.panels.handle('scope.save', saveScope)
   orca.panels.handle('bots.list', async () => ({ bots: await engine.bots() }))
   orca.settings.onDidChange(() => {
     reloadSettings().catch((error: unknown) => orca.log(`réglages : ${describe(error)}`))
@@ -219,7 +253,9 @@ function failedReport(host: string, mode: ScanMode, error: string): ScanReport {
     baseline: false,
     authored: 0,
     reviews: 0,
+    followed: 0,
     alerts: [],
+    attention: [],
     pending: 0,
     recipient: { state: 'notSelected' },
     errors: [error]
@@ -231,6 +267,20 @@ function accepted<T>(checked: Checked<T>): T {
     throw new Error(checked.error)
   }
   return checked.value
+}
+
+/** Keeps what still reads as a scope; another version may have written the rest. */
+function asScopes(value: unknown): Record<string, Scope> {
+  const kept: Record<string, Scope> = {}
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    for (const [host, scope] of Object.entries(value)) {
+      const checked = checkScope(scope)
+      if (checked.value !== null && !isEmptyScope(checked.value)) {
+        kept[host] = checked.value
+      }
+    }
+  }
+  return kept
 }
 
 /** Version 0.2.0 saved a single report. */

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::domain::{
-    Approval, MrId, MrIid, MrLink, Note, NoteId, Pipeline, PipelineId, ProjectId, ReviewProgress,
-    User,
+    Approval, MrDetail, MrId, MrIid, MrLink, MrRef, MrState, Note, NoteId, OpenMr, Pin, PinnedMr,
+    Pipeline, PipelineId, ReviewProgress, Reviewer, User,
 };
 use crate::orca::OrcaError;
 use crate::timestamp::Timestamp;
@@ -15,51 +15,85 @@ use super::*;
 const BOT_A: &str = "bot-a";
 const BOT_B: &str = "bot-b";
 
+type FakeMr = (OpenMr, Vec<Note>, Option<Pipeline>);
+
 #[derive(Default)]
 struct FakeGitLab {
-    authored: Vec<(OpenMr, Vec<Note>, Option<Pipeline>)>,
+    authored: Vec<FakeMr>,
     reviews: Vec<(OpenMr, ReviewProgress)>,
     merged: Vec<MergedMr>,
     approvals: BTreeMap<u64, Vec<Approval>>,
     /// What can still be read of merge requests that are not open.
-    past: Vec<(OpenMr, Vec<Note>, Option<Pipeline>)>,
-    /// Requests that fail: `user`, `authored`, `reviews`, `merged`, `notes 10`, `pipeline 10`,
-    /// `approvals 10`, `progress 20`.
+    past: Vec<FakeMr>,
+    /// Open merge requests of other people, listed by their project.
+    others: Vec<FakeMr>,
+    /// Project ids by path.
+    projects: BTreeMap<&'static str, u64>,
+    /// Merge requests merged through [`FakeGitLab::merge`].
+    merged_ids: BTreeSet<u64>,
+    /// Merge requests GitLab says cannot merge because of a conflict.
+    conflicts: BTreeSet<u64>,
+    /// Requests that fail: `user`, `authored`, `reviews`, `merged`, `project g/p`, `open 7`,
+    /// `pin g/p!10`, `notes 10`, `detail 10`, `approvals 10`, `reviewers 20`.
     down: BTreeSet<String>,
+    /// Requests made, in order, but for `user`.
+    calls: Mutex<Vec<String>>,
 }
 
 impl FakeGitLab {
     fn check(&self, request: String) -> Result<(), GitLabError> {
         if self.down.contains(&request) {
-            Err(GitLabError::Refused {
+            return Err(GitLabError::Refused {
                 endpoint: request,
                 reason: "HTTP 500".into(),
-            })
-        } else {
-            Ok(())
+            });
         }
+        self.calls.lock().unwrap().push(request);
+        Ok(())
     }
 
-    fn authored_mr(&self, mr: &MrRef) -> &(OpenMr, Vec<Note>, Option<Pipeline>) {
+    fn find(&self, mr: &MrRef) -> &FakeMr {
         self.authored
             .iter()
+            .chain(&self.others)
             .chain(&self.past)
             .find(|(open, ..)| open.mr.id == mr.id)
             .unwrap()
     }
 
-    /// No longer open, whatever it became.
-    fn close(&mut self, id: u64) {
-        let index = self
-            .authored
-            .iter()
-            .position(|(open, ..)| open.mr.id.0 == id);
-        self.past.push(self.authored.remove(index.unwrap()));
+    fn state(&self, mr: &MrRef) -> MrState {
+        let open = |list: &[FakeMr]| list.iter().any(|(open, ..)| open.mr.id == mr.id);
+        if open(&self.authored) || open(&self.others) {
+            MrState::Opened
+        } else if self.merged.iter().any(|merged| merged.mr.id == mr.id)
+            || self.merged_ids.contains(&mr.id.0)
+        {
+            MrState::Merged
+        } else {
+            MrState::Closed
+        }
     }
 
+    /// No longer open, whatever it became.
+    fn close(&mut self, id: u64) {
+        let list = if self.authored.iter().any(|(open, ..)| open.mr.id.0 == id) {
+            &mut self.authored
+        } else {
+            &mut self.others
+        };
+        let index = list.iter().position(|(open, ..)| open.mr.id.0 == id);
+        let closed = list.remove(index.unwrap());
+        self.past.push(closed);
+    }
+
+    /// Only the user's own are in the listing of merges.
     fn merge(&mut self, id: u64, minute: u32) {
+        let author = self.find(&open(id, 1).mr).0.author;
         self.close(id);
-        self.merged.push(merged(id, minute));
+        self.merged_ids.insert(id);
+        if author == me().id {
+            self.merged.push(merged(id, minute));
+        }
     }
 
     fn approve(&mut self, id: u64, approver: u64, minute: u32) {
@@ -68,11 +102,21 @@ impl FakeGitLab {
             at: Some(at(minute)),
         });
     }
+
+    fn take_calls(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
 }
 
 impl GitLab for FakeGitLab {
     fn current_user(&self) -> Result<User, GitLabError> {
-        self.check("user".into()).map(|()| me())
+        if self.down.contains("user") {
+            return Err(GitLabError::Refused {
+                endpoint: "user".into(),
+                reason: "HTTP 500".into(),
+            });
+        }
+        Ok(me())
     }
 
     fn authored_open(&self, author: UserId) -> Result<Vec<OpenMr>, GitLabError> {
@@ -112,6 +156,52 @@ impl GitLab for FakeGitLab {
         Ok(listed)
     }
 
+    fn project_id(&self, path: &ProjectPath) -> Result<ProjectId, GitLabError> {
+        self.check(format!("project {path}"))?;
+        let id = self.projects.get(path.to_string().as_str());
+        id.map(|id| ProjectId(*id)).ok_or(GitLabError::Refused {
+            endpoint: format!("project {path}"),
+            reason: "HTTP 404".into(),
+        })
+    }
+
+    fn project_open(
+        &self,
+        project: ProjectId,
+        label: Option<&Label>,
+    ) -> Result<Vec<OpenMr>, GitLabError> {
+        let label = label.map_or(String::new(), |label| format!(" {}", label.encoded()));
+        self.check(format!("open {project}{label}"))?;
+        let mut listed: Vec<OpenMr> = self
+            .authored
+            .iter()
+            .chain(&self.others)
+            .map(|(open, ..)| open.clone())
+            .filter(|open| open.mr.project_id == project)
+            .collect();
+        listed.sort_by_key(|open| open.mr.id);
+        Ok(listed)
+    }
+
+    fn pinned(&self, pin: &Pin) -> Result<PinnedMr, GitLabError> {
+        self.check(format!("pin {pin}"))?;
+        let text = pin.to_string();
+        let (path, iid) = text.rsplit_once('!').unwrap();
+        let project = ProjectId(self.projects[path]);
+        let iid = MrIid(iid.parse().unwrap());
+        let (open, ..) = self
+            .authored
+            .iter()
+            .chain(&self.others)
+            .chain(&self.past)
+            .find(|(open, ..)| open.mr.project_id == project && open.mr.iid == iid)
+            .unwrap();
+        Ok(PinnedMr {
+            mr: open.mr.clone(),
+            detail: self.read_detail(&open.mr),
+        })
+    }
+
     fn approvals(&self, mr: &MrRef) -> Result<Vec<Approval>, GitLabError> {
         self.check(format!("approvals {}", mr.id))?;
         Ok(self.approvals.get(&mr.id.0).cloned().unwrap_or_default())
@@ -119,25 +209,38 @@ impl GitLab for FakeGitLab {
 
     fn notes(&self, mr: &MrRef) -> Result<Vec<Note>, GitLabError> {
         self.check(format!("notes {}", mr.id))?;
-        Ok(self.authored_mr(mr).1.clone())
+        Ok(self.find(mr).1.clone())
     }
 
-    fn head_pipeline(&self, mr: &MrRef) -> Result<Option<Pipeline>, GitLabError> {
-        self.check(format!("pipeline {}", mr.id))?;
-        Ok(self.authored_mr(mr).2.clone())
+    fn detail(&self, mr: &MrRef) -> Result<MrDetail, GitLabError> {
+        self.check(format!("detail {}", mr.id))?;
+        Ok(self.read_detail(mr))
     }
 
-    fn review_progress(
-        &self,
-        mr: &MrRef,
-        _: UserId,
-    ) -> Result<Option<ReviewProgress>, GitLabError> {
-        self.check(format!("progress {}", mr.id))?;
+    fn reviewers(&self, mr: &MrRef) -> Result<Vec<Reviewer>, GitLabError> {
+        self.check(format!("reviewers {}", mr.id))?;
         Ok(self
             .reviews
             .iter()
-            .find(|(open, _)| open.mr.id == mr.id)
-            .map(|(_, progress)| *progress))
+            .filter(|(open, _)| open.mr.id == mr.id)
+            .map(|(_, progress)| Reviewer {
+                user: me().id,
+                progress: *progress,
+                requests_changes: false,
+            })
+            .collect())
+    }
+}
+
+impl FakeGitLab {
+    fn read_detail(&self, mr: &MrRef) -> MrDetail {
+        let (open, _, pipeline) = self.find(mr);
+        MrDetail {
+            author: Some(open.author),
+            state: Some(self.state(mr)),
+            pipeline: pipeline.clone(),
+            conflict: Some(self.conflicts.contains(&mr.id.0)),
+        }
     }
 }
 
@@ -233,17 +336,23 @@ fn host() -> Host {
 }
 
 fn open(id: u64, author: u64) -> OpenMr {
-    let address = format!("https://gitlab.example/groupe/projet/-/merge_requests/{id}");
+    open_in(id, author, "groupe/projet")
+}
+
+fn open_in(id: u64, author: u64, path: &str) -> OpenMr {
+    let address = format!("https://gitlab.example/{path}/-/merge_requests/{id}");
     OpenMr {
         mr: MrRef {
             id: MrId(id),
             iid: MrIid(id),
-            project_id: ProjectId(3),
+            project_id: ProjectId(PROJECTS.iter().find(|(name, _)| *name == path).unwrap().1),
             link: MrLink::parse(&address, &host(), MrIid(id)),
         },
         author: UserId(author),
     }
 }
+
+const PROJECTS: [(&str, u64); 2] = [("groupe/projet", 3), ("autre/depot", 9)];
 
 fn merged(id: u64, minute: u32) -> MergedMr {
     MergedMr {
@@ -277,6 +386,7 @@ fn failed(id: u64) -> Pipeline {
 struct Bench {
     dir: tempfile::TempDir,
     gitlab: FakeGitLab,
+    scope: Scope,
     cancel: Cancel,
 }
 
@@ -291,6 +401,7 @@ impl Bench {
                 past: [1, 2, 3].map(|id| (open(id, 1), Vec::new(), None)).into(),
                 ..FakeGitLab::default()
             },
+            scope: Scope::default(),
             cancel: Cancel::default(),
         };
         let report = bench.scan(&FakeOrca::default(), None, Mode::Live);
@@ -312,6 +423,7 @@ impl Bench {
             orca,
             host: &host(),
             state_dir: self.dir.path(),
+            scope: &self.scope,
             bot: bot.as_ref(),
             mode,
             now_ms: 1_000,
@@ -627,6 +739,7 @@ fn a_failed_first_listing_of_merges_makes_the_next_one_the_first() {
             down: ["merged".to_owned()].into(),
             ..FakeGitLab::default()
         },
+        scope: Scope::default(),
         cancel: Cancel::default(),
     };
     let orca = available();
@@ -657,6 +770,7 @@ fn upgrading_from(state: &str, gitlab: FakeGitLab) -> Bench {
     let bench = Bench {
         dir: tempfile::tempdir().unwrap(),
         gitlab,
+        scope: Scope::default(),
         cancel: Cancel::default(),
     };
     let folder = bench.dir.path().join("gitlab.example/1");
@@ -715,7 +829,7 @@ fn a_state_of_format_2_keeps_its_alerts_and_brings_no_history() {
         "sent again as it was"
     );
     assert!(sent[1].body.contains("Notes : 102\n"));
-    assert!(bench.saved().starts_with(b"{\"version\":3,"));
+    assert!(bench.saved().starts_with(b"{\"version\":4,"));
 
     // Activity on what merged before the upgrade does not make it news.
     for merged in &mut bench.gitlab.merged {
@@ -878,6 +992,7 @@ fn an_attempt_is_on_disk_before_orca_is_asked() {
         gitlab: &bench.gitlab,
         orca: &CheckingOrca(&bench),
         host: &host(),
+        scope: &Scope::default(),
         state_dir: bench.dir.path(),
         bot: Some(&BOT_A.parse().unwrap()),
         mode: Mode::Live,
@@ -916,6 +1031,7 @@ fn a_dry_run_before_any_scan_leaves_no_trace() {
     let bench = Bench {
         dir: tempfile::tempdir().unwrap(),
         gitlab: FakeGitLab::default(),
+        scope: Scope::default(),
         cancel: Cancel::default(),
     };
     let report = bench.scan(&available(), Some(BOT_A), Mode::DryRun);
@@ -1010,4 +1126,165 @@ fn parallel_reads_keep_their_order() {
     let doubled: Vec<u32> = (0..100).map(|item| item * 2).collect();
     assert_eq!(in_parallel(&items, |item| item * 2), doubled);
     assert_eq!(in_parallel(&[], |item: &u32| *item).len(), 0);
+}
+
+// Followed projects and pinned merge requests.
+
+fn scoped(scope: &str) -> Bench {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.projects = PROJECTS.into();
+    bench.scope = scope.parse().unwrap();
+    bench.gitlab.take_calls();
+    bench
+}
+
+fn note_by(id: u64, author: u64) -> Note {
+    Note {
+        author: Some(UserId(author)),
+        ..note(id)
+    }
+}
+
+#[test]
+fn a_project_followed_for_everyone_starts_silently_then_tells_its_news_once() {
+    let mut bench =
+        scoped(r#"{"projects":[{"path":"groupe/projet","everyone":true,"label":"type::bug"}]}"#);
+    bench.gitlab.others = vec![(open(30, 5), vec![note_by(300, 5)], Some(failed(4)))];
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert!(report.baseline, "what the project holds is history");
+    assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    assert_eq!((report.authored, report.followed), (1, 1));
+    assert_eq!(report.attention.len(), 1);
+    assert_eq!(report.attention[0].reference, "groupe/projet!30");
+    assert_eq!(report.attention[0].problems, ["pipeline 4 en échec"]);
+    let calls = bench.gitlab.take_calls();
+    assert_eq!(calls[..2], ["project groupe/projet", "authored"]);
+    assert!(calls.contains(&"open 3 type%3A%3Abug".to_owned()));
+
+    bench.gitlab.others[0].1.push(note_by(301, 2));
+    bench.gitlab.others[0].1.push(note_by(302, 5));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert!(!report.baseline);
+    let sent = orca.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].subject,
+        "GitLab projet 3 MR !30 : 2 nouveaux commentaires"
+    );
+    assert!(sent[0].body.contains("que ton propriétaire suit.\n"));
+    assert!(!sent[0].body.contains("bug"), "no label reaches the bot");
+    let calls = bench.gitlab.take_calls();
+    assert!(
+        !calls.contains(&"project groupe/projet".to_owned()),
+        "resolved once"
+    );
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+
+    bench.gitlab.merge(30, 90);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.alerts[0].headlines, ["fusionnée"]);
+    assert_eq!(report.followed, 0);
+    assert_eq!(
+        orca.take_sent()[0].subject,
+        "GitLab projet 3 MR !30 : fusionnée"
+    );
+    bench.gitlab.take_calls();
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+    let calls = bench.gitlab.take_calls();
+    assert!(calls.iter().all(|call| !call.ends_with(" 30")), "{calls:?}");
+}
+
+#[test]
+fn a_project_no_longer_followed_is_no_longer_read() {
+    let mut bench = scoped(r#"{"projects":[{"path":"groupe/projet","everyone":true}]}"#);
+    bench.gitlab.others = vec![(open(30, 5), vec![note(300)], None)];
+    let orca = available();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    bench.scope = Scope::default();
+    bench.gitlab.others[0].1.push(note(301));
+    bench.gitlab.take_calls();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.alerts.len(), report.followed), (0, 0));
+    let calls = bench.gitlab.take_calls();
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.contains("30") && !call.starts_with("open"))
+    );
+
+    bench.scope = r#"{"projects":[{"path":"groupe/projet","everyone":true}]}"#
+        .parse()
+        .unwrap();
+    bench.gitlab.others[0].1.push(note(302));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.alerts.len(), 0, "following it again starts anew");
+    bench.gitlab.others[0].1.push(note(303));
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 1);
+}
+
+#[test]
+fn a_pinned_merge_request_is_watched_anywhere_for_its_conflicts_too() {
+    let mut bench = scoped(r#"{"projects":[{"path":"groupe/projet"}],"pins":["autre/depot!40"]}"#);
+    bench.gitlab.others = vec![(open_in(40, 5, "autre/depot"), vec![note(400)], None)];
+    bench.gitlab.conflicts = [40].into();
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    assert_eq!((report.authored, report.followed), (1, 1));
+    assert_eq!(report.attention[0].reference, "autre/depot!40");
+    assert_eq!(report.attention[0].problems, ["conflit de fusion"]);
+    let calls = bench.gitlab.take_calls();
+    assert!(calls.contains(&"pin autre/depot!40".to_owned()));
+    assert!(
+        !calls.contains(&"detail 40".to_owned()),
+        "the pin's reading is enough"
+    );
+
+    bench.gitlab.conflicts.clear();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.alerts.len(), report.attention.len()), (0, 0));
+    bench.gitlab.conflicts = [40].into();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    let sent = orca.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].subject,
+        "GitLab projet 9 MR !40 : conflit de fusion"
+    );
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+
+    bench.gitlab.close(40);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.alerts.len(), report.attention.len()), (0, 0));
+    bench.gitlab.take_calls();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    let calls = bench.gitlab.take_calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.ends_with("40"))
+            .collect::<Vec<_>>(),
+        ["pin autre/depot!40"],
+        "a closed pin is no longer read beyond its state"
+    );
+}
+
+#[test]
+fn a_project_gitlab_cannot_find_is_reported_and_asked_again() {
+    let mut bench = scoped(r#"{"projects":[{"path":"groupe/inconnu"}]}"#);
+    bench.comment(101);
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.status, Status::Partial);
+    assert!(report.errors[0].starts_with("dépôt groupe/inconnu : "));
+    assert_eq!((report.authored, report.alerts.len()), (0, 0));
+
+    bench.gitlab.projects.insert("groupe/inconnu", 3);
+    bench.comment(102);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.authored), (Status::Ok, 1));
+    assert_eq!(report.alerts.len(), 0, "what came meanwhile is history");
+    bench.comment(103);
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 1);
 }

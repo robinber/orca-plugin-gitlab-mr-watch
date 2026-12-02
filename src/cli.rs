@@ -17,6 +17,7 @@ use crate::orca::{Bot, Orca, OrcaClient, OrcaError};
 use crate::process::{Cancel, Runner};
 use crate::report::{Status, describe};
 use crate::scan::{Mode, Scan};
+use crate::scope::Scope;
 use crate::tools::{self, ToolError};
 
 /// Upper bound of one scan, below the five minutes after which the plugin gives up on it.
@@ -67,6 +68,12 @@ struct ScanArgs {
     /// Id of the bot that receives alerts; without one, alerts wait
     #[arg(long)]
     bot_id: Option<BotId>,
+    /// What to follow, as a JSON object of `projects`, each with a `path` such as
+    /// `group/project` and optionally `everyone` and a `label`, and of `pins` such as
+    /// `group/project!12`. Without projects, the user's own merge requests and review requests
+    /// are followed wherever they are
+    #[arg(long)]
+    scope: Option<Scope>,
     /// Show what would be sent; record and send nothing
     #[arg(long)]
     dry_run: bool,
@@ -155,6 +162,7 @@ fn scan(args: ScanArgs) -> Result<Exit, CliError> {
         gitlab: &GlabClient::new(glab, args.host.clone(), runner.clone()),
         orca: &OrcaClient::new(orca, runner),
         host: &args.host,
+        scope: &args.scope.unwrap_or_default(),
         state_dir: &state_dir,
         bot: args.bot_id.as_ref(),
         mode: if args.dry_run {

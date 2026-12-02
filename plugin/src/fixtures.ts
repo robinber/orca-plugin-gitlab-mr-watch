@@ -1,5 +1,6 @@
 // Shared by the tests and the panel scenarios.
 import type { ScanReport, WatchView } from './protocol'
+import { EMPTY_SCOPE } from './scope'
 
 export const HOST = 'gitlab.example'
 
@@ -13,7 +14,9 @@ export function report(changes: Partial<ScanReport> = {}): ScanReport {
     baseline: false,
     authored: 3,
     reviews: 1,
+    followed: 0,
     alerts: [],
+    attention: [],
     pending: 0,
     recipient: { state: 'notSelected' },
     errors: [],
@@ -28,6 +31,7 @@ export function view(changes: Partial<WatchView> = {}): WatchView {
     host: HOST,
     intervalMinutes: 5,
     botId: '',
+    scope: EMPTY_SCOPE,
     lastScan: report(),
     lastDryRun: null,
     ...changes

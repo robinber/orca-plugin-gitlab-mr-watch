@@ -14,10 +14,9 @@ use crate::domain::{Host, User};
 use crate::watch::WatchState;
 
 mod v1;
+mod v3;
 
-const FORMAT_VERSION: u32 = 3;
-/// Format 3 without approvals and merges, which count as never read.
-const FORMAT_WITHOUT_APPROVALS: u32 = 2;
+const FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
@@ -109,7 +108,10 @@ impl Store {
         };
         // The version is read first, so a newer layout is not reported as damage.
         let state = match self.parse::<IgnoredAny>(&bytes)?.version {
-            FORMAT_VERSION | FORMAT_WITHOUT_APPROVALS => self.parse::<WatchState>(&bytes)?.state,
+            FORMAT_VERSION => self.parse::<WatchState>(&bytes)?.state,
+            v3::FORMAT_VERSION | v3::FORMAT_WITHOUT_APPROVALS => {
+                self.parse::<v3::State>(&bytes)?.state.upgrade()
+            }
             v1::FORMAT_VERSION => self.parse::<v1::State>(&bytes)?.state.upgrade(host),
             found => return Err(StoreError::Format { path, found }),
         };
@@ -216,6 +218,7 @@ mod tests {
                 authored: crate::watch::Known::Yes(Vec::new()),
                 ..crate::watch::Observation::default()
             },
+            &crate::scope::Coverage::default(),
             UserId(7),
             1,
         );
@@ -238,15 +241,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         fs::create_dir_all(&store.folder).unwrap();
-        fs::write(store.path(), "{\"version\":3,\"state\":{").unwrap();
+        fs::write(store.path(), "{\"version\":4,\"state\":{").unwrap();
         assert!(matches!(
             store.load(&host()),
             Err(StoreError::Damaged { .. })
         ));
-        fs::write(store.path(), "{\"version\":4,\"state\":{\"other\":1}}").unwrap();
+        fs::write(store.path(), "{\"version\":5,\"state\":{\"other\":1}}").unwrap();
         assert!(matches!(
             store.load(&host()),
-            Err(StoreError::Format { found: 4, .. })
+            Err(StoreError::Format { found: 5, .. })
         ));
     }
 

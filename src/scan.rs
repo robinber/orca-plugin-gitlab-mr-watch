@@ -11,18 +11,17 @@ use std::thread;
 
 use uuid::Uuid;
 
-use crate::domain::{BotId, Host, MergedMr, MrRef, OpenMr, UserId};
+use crate::domain::{BotId, Host, Label, MergedMr, ProjectId, ProjectPath, UserId};
 use crate::gitlab::{GitLab, GitLabError};
 use crate::message;
 use crate::orca::{Bot, Handoff, Orca, OrcaError};
 use crate::process::Cancel;
 use crate::report::{
-    AlertReport, Delivery, MessageReport, Recipient, ScanReport, Status, describe,
+    AlertReport, AttentionReport, Delivery, MessageReport, Recipient, ScanReport, Status, describe,
 };
+use crate::scope::{Coverage, Scope};
 use crate::store::{self, ScanLock, Store, StoreError};
-use crate::watch::{
-    Alert, AuthoredMr, Known, Observation, PendingAlert, ReviewRequest, WatchState,
-};
+use crate::watch::{Alert, Known, Observation, PendingAlert, Planned, Reading, WatchState};
 
 /// Merge requests read at the same time.
 const PARALLEL_READS: usize = 4;
@@ -48,6 +47,7 @@ pub(crate) struct Scan<'a, G, O> {
     pub(crate) gitlab: &'a G,
     pub(crate) orca: &'a O,
     pub(crate) host: &'a Host,
+    pub(crate) scope: &'a Scope,
     pub(crate) state_dir: &'a Path,
     pub(crate) bot: Option<&'a BotId>,
     pub(crate) mode: Mode,
@@ -69,17 +69,30 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         let mut state = store.load(self.host)?.unwrap_or_default();
 
         let mut errors = Vec::new();
-        let observation = self.read(me.id, &state, &mut errors);
+        let coverage = self.resolve(&mut state, &mut errors);
+        let observation = self.read(me.id, &state, &coverage, &mut errors);
         // A cancelled scan read only part of GitLab, and its caller no longer wants the rest.
         if self.cancel.is_triggered() {
             return Err(ScanError::Cancelled);
         }
-        let authored = count(&observation.authored);
-        let reviews = count(&observation.reviews);
-        let baseline = !(state.authored.is_known() && state.reviews.is_known());
-        for alert in state.observe(observation, me.id, self.now_ms) {
+        let counts = state.counts(&coverage, &observation, me.id);
+        let baseline = state.is_first_reading(&observation);
+        for alert in state.observe(observation, &coverage, me.id, self.now_ms) {
             state.enqueue(alert);
         }
+        let attention = state
+            .attention(self.now_ms)
+            .into_iter()
+            .map(|attention| AttentionReport {
+                reference: attention.mr.label(),
+                url: attention.mr.address(self.host),
+                problems: attention
+                    .problems
+                    .into_iter()
+                    .map(message::problem)
+                    .collect(),
+            })
+            .collect();
 
         let recipient = self.recipient(&state, &mut errors);
         let alerts = match &lock {
@@ -103,9 +116,11 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             finished_at: self.now_ms,
             user: Some(me.username),
             baseline,
-            authored,
-            reviews,
+            authored: counts.authored,
+            reviews: counts.reviews,
+            followed: counts.followed,
             alerts,
+            attention,
             pending,
             recipient,
             errors,
@@ -127,7 +142,9 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             baseline: false,
             authored: 0,
             reviews: 0,
+            followed: 0,
             alerts: Vec::new(),
+            attention: Vec::new(),
             pending: 0,
             recipient: self
                 .bot
@@ -138,8 +155,34 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         }
     }
 
+    /// Asks GitLab the id of each project path named for the first time. One it cannot tell is
+    /// left out of this scan, and asked again by the next.
+    fn resolve(&self, state: &mut WatchState, errors: &mut Vec<String>) -> Coverage {
+        let named = &self.scope.projects;
+        let paths = &mut state.targets.paths;
+        paths.retain(|path, _| named.iter().any(|project| project.path == *path));
+        let unknown: Vec<&ProjectPath> = named
+            .iter()
+            .map(|project| &project.path)
+            .filter(|path| !paths.contains_key(*path))
+            .collect();
+        let ids = in_parallel(&unknown, |path| self.gitlab.project_id(path));
+        for (path, id) in unknown.into_iter().zip(ids) {
+            if let Known::Yes(id) = keep(id, &format!("dépôt {path}"), errors) {
+                paths.insert(path.clone(), id);
+            }
+        }
+        Coverage::new(self.scope, paths)
+    }
+
     /// Reads all it can; each reading that fails is missing from the result and listed in `errors`.
-    fn read(&self, me: UserId, state: &WatchState, errors: &mut Vec<String>) -> Observation {
+    fn read(
+        &self,
+        me: UserId,
+        state: &WatchState,
+        coverage: &Coverage,
+        errors: &mut Vec<String>,
+    ) -> Observation {
         let authored = keep(
             self.gitlab.authored_open(me),
             "tes merge requests ouvertes",
@@ -150,29 +193,54 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             "tes demandes de review",
             errors,
         );
+        let everyone: Vec<(&ProjectPath, ProjectId, Option<&Label>)> = state
+            .targets
+            .paths
+            .iter()
+            .filter_map(|(path, id)| Some((path, *id, coverage.everyone.get(id)?.as_ref())))
+            .collect();
+        let listed = in_parallel(&everyone, |(_, id, label)| {
+            self.gitlab.project_open(*id, *label)
+        });
+        let projects = everyone
+            .iter()
+            .zip(listed)
+            .map(|((path, id, _), listed)| {
+                (
+                    *id,
+                    keep(listed, &format!("merge requests de {path}"), errors),
+                )
+            })
+            .collect();
+        let read = in_parallel(&coverage.pins, |pin| self.gitlab.pinned(pin));
+        let pins = coverage
+            .pins
+            .iter()
+            .zip(read)
+            .map(|(pin, read)| {
+                (
+                    pin.clone(),
+                    keep(read, &format!("MR épinglée {pin}"), errors),
+                )
+            })
+            .collect();
         // After the open ones, so a merge request that merges meanwhile is in one listing at least.
         let merged = keep(
             self.read_merged(me, state),
             "tes merge requests fusionnées",
             errors,
         );
-        let merged_to_read = match &merged {
-            Known::Yes(listed) => state.merged_to_read(listed),
-            Known::No => state.merged_to_read(&[]),
-        };
-        Observation {
-            authored: authored.map(|listed| {
-                let listed: Vec<MrRef> = listed.into_iter().map(|open| open.mr).collect();
-                self.read_authored(&listed, errors)
-            }),
-            last_readings: self.read_authored(&merged_to_read, errors),
+        let mut observation = Observation {
+            authored,
+            reviews,
             merged,
-            reviews: reviews.map(|mut listed| {
-                // A review the user asked of themselves is on a merge request already watched.
-                listed.retain(|open| open.author != me);
-                self.read_reviews(&listed, me, errors)
-            }),
-        }
+            projects,
+            pins,
+            readings: Vec::new(),
+        };
+        let plan = state.plan(coverage, &observation, me);
+        observation.readings = self.read_planned(&plan, errors);
+        observation
     }
 
     fn read_merged(&self, me: UserId, state: &WatchState) -> Result<Vec<MergedMr>, GitLabError> {
@@ -182,47 +250,42 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
         }
     }
 
-    fn read_authored(&self, mrs: &[MrRef], errors: &mut Vec<String>) -> Vec<AuthoredMr> {
-        let read = in_parallel(mrs, |mr| {
-            (
-                self.gitlab.notes(mr),
-                self.gitlab.head_pipeline(mr),
-                self.gitlab.approvals(mr),
-            )
+    /// Reads what `plan` asks, in parallel; the reviewers alone for a review request.
+    fn read_planned(&self, plan: &[Planned], errors: &mut Vec<String>) -> Vec<Reading> {
+        let read = in_parallel(plan, |planned| {
+            let mr = &planned.mr;
+            let activity = planned.activity.then(|| {
+                let detail = match &planned.detail {
+                    Some(detail) => Ok(detail.clone()),
+                    None => self.gitlab.detail(mr),
+                };
+                (detail, self.gitlab.notes(mr), self.gitlab.approvals(mr))
+            });
+            (activity, self.gitlab.reviewers(mr))
         });
-        mrs.iter()
+        plan.iter()
             .zip(read)
-            .map(|(mr, (notes, pipeline, approvals))| {
-                let label = mr.label();
-                AuthoredMr {
-                    notes: keep(notes, &format!("commentaires de {label}"), errors),
-                    pipeline: keep(pipeline, &format!("pipeline de {label}"), errors),
-                    approvals: keep(approvals, &format!("approbations de {label}"), errors),
-                    mr: mr.clone(),
+            .map(|(planned, (activity, reviewers))| {
+                let label = planned.mr.label();
+                let mut reading = Reading {
+                    mr: planned.mr.clone(),
+                    author: planned.author,
+                    activity: planned.activity,
+                    detail: Known::No,
+                    notes: Known::No,
+                    approvals: Known::No,
+                    reviewers: Known::No,
+                };
+                if let Some((detail, notes, approvals)) = activity {
+                    reading.detail = keep(detail, &format!("état de {label}"), errors);
+                    reading.notes = keep(notes, &format!("commentaires de {label}"), errors);
+                    reading.approvals =
+                        keep(approvals, &format!("approbations de {label}"), errors);
+                    reading.reviewers = keep(reviewers, &format!("reviewers de {label}"), errors);
+                } else {
+                    reading.reviewers = keep(reviewers, &format!("review de {label}"), errors);
                 }
-            })
-            .collect()
-    }
-
-    fn read_reviews(
-        &self,
-        listed: &[OpenMr],
-        me: UserId,
-        errors: &mut Vec<String>,
-    ) -> Vec<ReviewRequest> {
-        let read = in_parallel(listed, |open| self.gitlab.review_progress(&open.mr, me));
-        listed
-            .iter()
-            .zip(read)
-            .map(|(open, progress)| {
-                let what = format!("review de {}", open.mr.label());
-                ReviewRequest {
-                    open: open.clone(),
-                    progress: match keep(progress, &what, errors) {
-                        Known::Yes(Some(progress)) => Known::Yes(progress),
-                        Known::Yes(None) | Known::No => Known::No,
-                    },
-                }
+                reading
             })
             .collect()
     }
@@ -369,13 +432,6 @@ fn find_recipient(id: &BotId, bots: Vec<Bot>) -> Recipient {
             paused: true,
         }) => Recipient::Paused { id, name },
         Some(Bot { id, name, .. }) => Recipient::Available { id, name },
-    }
-}
-
-fn count<T>(listed: &Known<Vec<T>>) -> usize {
-    match listed {
-        Known::Yes(listed) => listed.len(),
-        Known::No => 0,
     }
 }
 

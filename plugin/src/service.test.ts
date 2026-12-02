@@ -2,6 +2,7 @@ import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWor
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Engine, ScanOptions } from './engine'
 import { HOST, report } from './fixtures'
+import { EMPTY_SCOPE } from './scope'
 import type { Bot, ScanReport, WatchView } from './protocol'
 import { startService, type Service } from './service'
 
@@ -50,12 +51,17 @@ async function start(
   options: {
     settings?: Record<string, string | number>
     lastScan?: ScanReport | ScanReport[]
+    storage?: Record<string, unknown>
     results?: Record<string, unknown>
   } = {}
 ) {
+  const storage = {
+    ...(options.lastScan ? { lastScan: options.lastScan } : {}),
+    ...options.storage
+  }
   const host = mockHost({
     settings: { gitlabHost: HOST, intervalMinutes: 5, botId: '', ...options.settings },
-    ...(options.lastScan ? { storage: { lastScan: options.lastScan } } : {}),
+    ...(Object.keys(storage).length > 0 ? { storage } : {}),
     ...(options.results ? { results: options.results } : {})
   })
   let service: Service | undefined
@@ -83,7 +89,12 @@ test('a manual scan passes the settings and shows its result', async () => {
   const mounted = await start(engine, { settings: { botId: 'bot-a' } })
   const started = await mounted.request('watch.scan', { mode: 'live' })
   assert.equal(started.running, 'live')
-  assert.deepEqual(engine.started[0]?.options, { host: HOST, botId: 'bot-a', dryRun: false })
+  assert.deepEqual(engine.started[0]?.options, {
+    host: HOST,
+    botId: 'bot-a',
+    dryRun: false,
+    scope: EMPTY_SCOPE
+  })
   assert.equal(statusBar(mounted).at(-1)?.['text'], 'MR …')
 
   engine.started[0]?.finish(report({ pending: 2, status: 'partial' }))
@@ -187,7 +198,7 @@ test('a new installation reads nothing until a host is saved, then scans it soon
   await new Promise((resolve) => setTimeout(resolve, 2_200))
   assert.deepEqual(
     engine.started.map(({ options }) => options),
-    [{ host: HOST, botId: 'bot-a', dryRun: false }]
+    [{ host: HOST, botId: 'bot-a', dryRun: false, scope: EMPTY_SCOPE }]
   )
 })
 
@@ -345,7 +356,12 @@ test('the next scan reads the saved host, with the same bot', async () => {
   assert.equal(mounted.host.data().settings['botId'], 'bot-a')
 
   await mounted.request('watch.scan', { mode: 'live' })
-  assert.deepEqual(engine.started[0]?.options, { host: OTHER, botId: 'bot-a', dryRun: false })
+  assert.deepEqual(engine.started[0]?.options, {
+    host: OTHER,
+    botId: 'bot-a',
+    dryRun: false,
+    scope: EMPTY_SCOPE
+  })
 })
 
 test('each host keeps its own last scan and count of waiting alerts', async () => {
@@ -460,4 +476,90 @@ test('the last scan version 0.2.0 stored is still shown and then kept beside the
   await settle()
   const back = await mounted.request('settings.save', { host: HOST })
   assert.deepEqual(back.lastScan, lastScan)
+})
+
+const SCOPE = {
+  projects: [
+    { path: 'groupe/projet', everyone: true, label: 'type::bug' },
+    { path: 'groupe/autre', everyone: false }
+  ],
+  pins: ['ailleurs/depot!12']
+}
+
+test('a scope is kept per host, read by the next scan, and survives a restart', async () => {
+  const engine = fakeEngine()
+  const mounted = await start(engine, { lastScan: report() })
+  const saved = await mounted.request('scope.save', { host: HOST, scope: SCOPE })
+  assert.deepEqual(saved.scope, SCOPE)
+  assert.equal(engine.started.length, 0, 'saving starts no scan')
+  assert.deepEqual(mounted.posts.at(-1)?.payload, saved, 'open panels follow')
+  await mounted.request('watch.scan', { mode: 'live' })
+  assert.deepEqual(engine.started[0]?.options.scope, SCOPE)
+  engine.started[0]?.finish(report())
+  await settle()
+
+  const other = await mounted.request('settings.save', { host: OTHER })
+  assert.deepEqual(other.scope, EMPTY_SCOPE, 'another host has its own')
+  await mounted.request('watch.scan', { mode: 'dryRun' })
+  assert.deepEqual(engine.started[1]?.options.scope, EMPTY_SCOPE)
+  engine.started[1]?.finish(report({ host: OTHER, dryRun: true }))
+  await settle()
+  assert.deepEqual((await mounted.request('settings.save', { host: HOST })).scope, SCOPE)
+
+  const { storage } = mounted.host.data()
+  assert.deepEqual(storage['scopes'], { [HOST]: SCOPE })
+  await mounted.deactivate()
+  const restarted = await start(fakeEngine(), { storage })
+  assert.deepEqual((await restarted.request('watch.get')).scope, SCOPE)
+})
+
+test('an emptied scope follows the user everywhere again and leaves no entry', async () => {
+  const mounted = await start(fakeEngine(), { storage: { scopes: { [HOST]: SCOPE } } })
+  const emptied = await mounted.request('scope.save', { host: HOST, scope: EMPTY_SCOPE })
+  assert.deepEqual(emptied.scope, EMPTY_SCOPE)
+  assert.deepEqual(mounted.host.data().storage['scopes'], {})
+})
+
+test('a scope for another host, without one, or that the engine would refuse is not saved', async () => {
+  const mounted = await start(fakeEngine(), { lastScan: report() })
+  const before = await mounted.request('watch.get')
+  await assert.rejects(
+    mounted.request('scope.save', { host: OTHER, scope: SCOPE }),
+    /L'hôte GitLab a changé/
+  )
+  const wrong: unknown[] = [
+    { projects: [{ path: 'projet', everyone: false }], pins: [] },
+    { projects: [{ path: 'g/p', everyone: false, label: 'bug' }], pins: [] },
+    { projects: [{ path: 'g/p', everyone: true, label: 'a,b' }], pins: [] },
+    {
+      projects: [
+        { path: 'g/p', everyone: true },
+        { path: 'G/P', everyone: false }
+      ],
+      pins: []
+    },
+    { projects: [], pins: ['https://gitlab.example/g/p/-/merge_requests/1'] },
+    { projects: [], pins: ['g/p!0'] },
+    { projects: [], pins: ['g/p!1', 'G/p!1'] },
+    { projects: [] },
+    { projects: [], pins: Array.from({ length: 101 }, (_, index) => `g/p!${index + 1}`) }
+  ]
+  for (const scope of wrong) {
+    await assert.rejects(mounted.request('scope.save', { host: HOST, scope: scope as never }))
+  }
+  assert.deepEqual(mounted.host.data().storage['scopes'], undefined)
+  assert.deepEqual(await mounted.request('watch.get'), before)
+
+  const hostless = await start(fakeEngine(), { settings: { gitlabHost: '' } })
+  await assert.rejects(
+    hostless.request('scope.save', { host: '', scope: SCOPE }),
+    /indique d'abord l'hôte GitLab/
+  )
+})
+
+test('a stored scope that does not read as one is set aside', async () => {
+  const scopes = { [HOST]: { projects: [{ path: 'projet' }], pins: [] }, [OTHER]: SCOPE }
+  const mounted = await start(fakeEngine(), { storage: { scopes } })
+  assert.deepEqual((await mounted.request('watch.get')).scope, EMPTY_SCOPE)
+  assert.deepEqual((await mounted.request('settings.save', { host: OTHER })).scope, SCOPE)
 })

@@ -1,0 +1,105 @@
+{
+  "version": 3,
+  "state": {
+    "authored": {
+      "yes": {
+        "highest_id": 10,
+        "mrs": {
+          "10": {
+            "notes": {
+              "yes": [
+                100,
+                101
+              ]
+            },
+            "pipeline": {
+              "yes": {
+                "id": 7,
+                "status": "failed"
+              }
+            },
+            "approvals": {
+              "yes": {
+                "6": "2001-09-09T01:40:00.000Z"
+              }
+            },
+            "last_seen_ms": 1000000000000
+          }
+        }
+      }
+    },
+    "reviews": {
+      "yes": {
+        "20": {
+          "requested": true,
+          "progress": {
+            "yes": "awaiting"
+          },
+          "last_seen_ms": 1000000000000
+        }
+      }
+    },
+    "merges": {
+      "yes": {
+        "since": "2001-09-09T01:46:40.000Z",
+        "latest": "2001-09-09T01:46:40.000Z",
+        "known": {
+          "5": "2001-09-09T01:46:40.000Z"
+        },
+        "unread": []
+      }
+    },
+    "outbox": [
+      {
+        "alert": {
+          "mr": {
+            "id": 10,
+            "iid": 10,
+            "project_id": 3,
+            "link": {
+              "scheme": "https",
+              "project": "g/p"
+            }
+          },
+          "news": {
+            "review_request": null,
+            "comments": {
+              "total": 1,
+              "notes": [
+                101
+              ]
+            },
+            "failed_pipeline": 7,
+            "approvals": [],
+            "merged": false
+          }
+        },
+        "attempt": null
+      },
+      {
+        "alert": {
+          "mr": {
+            "id": 20,
+            "iid": 20,
+            "project_id": 4,
+            "link": {
+              "scheme": "https",
+              "project": "g/q"
+            }
+          },
+          "news": {
+            "review_request": "first",
+            "comments": {
+              "total": 0,
+              "notes": []
+            },
+            "failed_pipeline": null,
+            "approvals": [],
+            "merged": false
+          }
+        },
+        "attempt": null
+      }
+    ]
+  }
+}

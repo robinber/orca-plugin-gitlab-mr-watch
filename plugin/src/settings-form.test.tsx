@@ -15,6 +15,7 @@ import {
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Engine, ScanOptions } from './engine'
 import { HOST, report, view } from './fixtures'
+import { EMPTY_SCOPE } from './scope'
 import * as panelModule from './panel'
 import type { ScanReport, SettingsChange, WatchView } from './protocol'
 import { startService, type Service } from './service'
@@ -136,7 +137,7 @@ test('both settings are saved, confirmed, used by the worker and there when it r
   assert.deepEqual(shownValues(reopened), [OTHER, '30'])
   assert.equal(notice(reopened, /Réglages enregistrés/), null)
   await reopened.press({ text: 'Scanner maintenant' })
-  assert.deepEqual(scans, [{ host: OTHER, botId: 'id-bravo', dryRun: false }])
+  assert.deepEqual(scans, [{ host: OTHER, botId: 'id-bravo', dryRun: false, scope: EMPTY_SCOPE }])
   assert.deepEqual([...shown.errors, ...reopened.errors], [])
   assert.deepEqual([...shown.refusals, ...reopened.refusals, ...running.refusals], [])
 })

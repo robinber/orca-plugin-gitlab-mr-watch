@@ -1,7 +1,8 @@
 # GitLab MR Watch
 
-Plugin Orca qui lit tes merge requests GitLab avec `glab` et transmet les nouveautés à un bot Orca de
-ton choix. Il ne modifie rien sur GitLab.
+Plugin Orca qui lit tes merge requests GitLab avec `glab`, ainsi que les dépôts et MR que tu choisis de
+suivre, et transmet à un bot Orca de ton choix ce qui demande ton attention. Il ne modifie rien sur
+GitLab.
 
 Le moteur est en Rust (`src/`) ; le worker et le panneau sont en TypeScript (`plugin/`). L'interface
 et les messages sont en français.
@@ -48,7 +49,9 @@ Dans le panneau GitLab MR Watch :
 2. **Bot destinataire** : choisis-le dans le menu, rempli à l'ouverture. Sans bot utilisable, les
    alertes attendent et le panneau dit pourquoi.
 3. **Intervalle de scan** : 5 minutes par défaut, de 1 à 240. Un scan fait quelques lectures de liste
-   et environ trois lectures par MR ouverte ; cinq minutes gardent une charge faible.
+   et quatre lectures par MR ouverte suivie ; cinq minutes gardent une charge faible.
+4. **Périmètre suivi** (facultatif) : les dépôts et MR épinglées de cet hôte, voir plus bas. Chaque
+   ajout ou retrait est enregistré tout de suite et compte au scan suivant.
 
 Dès que l'hôte est enregistré, le premier scan note l'existant sans rien envoyer. Les réglages du
 plugin dans Orca montrent les mêmes valeurs.
@@ -58,22 +61,46 @@ plugin dans Orca montrent les mêmes valeurs.
   et ses alertes en attente, qui ne repartent que lorsqu'on y revient.
 - L'élément de la barre d'état donne l'heure du dernier scan ; un clic lance un scan.
 
+## Périmètre
+
+Sans dépôt nommé, le suivi couvre tes MR et les reviews qu'on te demande sur tout l'hôte, comme avant
+la 0.5.0. Le panneau ajoute :
+
+- **Des dépôts**, par leur chemin `groupe/projet` ou le lien d'une de leurs pages. Dès qu'un dépôt est
+  nommé, tes MR et tes demandes de review ne sont suivies que dans les dépôts nommés. L'option
+  « Toutes les MR du dépôt » y suit aussi les MR des autres, éventuellement limitées à un label.
+- **Des MR épinglées**, par leur lien ou `groupe/projet!12`, suivies où qu'elles soient, même hors des
+  dépôts nommés et même si tu n'en es ni l'auteur ni relecteur.
+
+Le périmètre est gardé par hôte. Une MR atteinte par plusieurs voies n'est lue et signalée qu'une fois.
+Ce qu'une cible contient au moment où tu l'ajoutes est relevé sans alerte ; retirer une cible oublie ce
+qu'elle seule apportait, et la rajouter refait ce relevé silencieux. Un chemin que GitLab ne connaît
+pas est signalé à chaque scan et ne suit rien.
+
 ## Ce qui est suivi
 
-- **Tes MR ouvertes** : nouveaux commentaires des autres, nouvelles approbations, pipeline de tête en
-  échec.
-- **La fusion de tes MR**, quelle que soit la personne qui fusionne, toi compris. Commentaires,
+Pour chaque MR ouverte suivie : nouveaux commentaires des autres, nouvelles approbations, nouvelle
+demande de changements d'un relecteur, pipeline de tête en échec, conflit de fusion confirmé par
+GitLab. S'y ajoutent :
+
+- **La fusion** d'une MR suivie, quelle que soit la personne qui fusionne, toi compris. Commentaires,
   approbations et pipeline sont lus une dernière fois et partent dans le même message. Une MR fermée
-  sans fusion ne donne pas d'alerte.
-- **Les MR ouvertes qui te demandent une review** : nouvelle demande, ou demande répétée après ta
-  review.
+  sans fusion ne donne pas d'alerte et sort du suivi.
+- **Les reviews qu'on te demande** : nouvelle demande, ou demande répétée après ta review.
 
 Une approbation compte dès qu'une personne l'a donnée dans GitLab, que les règles du projet soient
-satisfaites ou non. Le premier scan d'un hôte est silencieux sur tout ce qui existe déjà.
+satisfaites ou non ; sur la MR d'un autre, la tienne n'est pas une nouveauté. Un problème qui dure ne
+part qu'une fois : il repart s'il disparaît puis revient (pipeline relancé qui échoue de nouveau,
+conflit résolu puis revenu, relecteur qui redemande des changements après une nouvelle review). Un
+conflit ne compte que lorsque GitLab a vérifié la MR ; un état en cours de calcul ne résout rien. Le
+premier scan d'un hôte est silencieux sur tout ce qui existe déjà.
+
+Le panneau liste sous « À traiter » les MR qui, au dernier scan, attendent ta review ou ont un pipeline
+en échec, un conflit ou des demandes de changements, même déjà signalées ou relevées en silence.
 
 Les nouveautés d'une MR partent dans un seul message : types et nombres de changements, identifiants
 numériques, et lien vérifié pour l'instance configurée. Le bot traite ce message comme une demande
-de son propriétaire, donc aucun titre, commentaire ou nom écrit dans GitLab n'y figure ; il les lit
+de son propriétaire, donc aucun titre, label, commentaire ou nom écrit dans GitLab n'y figure ; il les lit
 lui-même avec les commandes `glab` en lecture seule que le message donne. Une lecture ou un envoi qui
 échoue est signalé et repris au scan suivant. L'état est dans
 `~/Library/Application Support/gitlab-mr-watch`, par hôte et par compte, lisible par toi seul ;
@@ -86,12 +113,22 @@ déplacer ce dossier refait un premier relevé.
 - Ce qui arrive à une MR après sa fusion, ou entre le dernier scan et une fermeture sans fusion, sauf
   si elle rouvre.
 - L'ordre exact des événements entre deux scans : le message les regroupe.
+- La MR d'un autre, dans un dépôt suivi en entier, ouverte puis fusionnée ou fermée entre deux scans.
+- Les discussions non résolues : l'API ne les expose pas de façon fiable à ce coût, elles ne sont pas
+  suivies. Les demandes de changements viennent de l'état des relecteurs que donne GitLab ; une
+  instance qui ne le fournit pas n'en signale aucune.
+- Plus d'un label par dépôt : le filtre en prend un seul.
 
 Les fusions, elles, se rattrapent : après un arrêt ou une lecture en échec, toutes celles survenues
 depuis sont signalées. Si la dernière lecture d'une MR fusionnée échoue, la fusion part quand même et
 la lecture est retentée pendant 24 heures.
 
 ## Mettre à jour
+
+La version 0.5.0 convertit l'état de la 0.4.0 au format 4 à son premier scan. Les alertes en attente
+sont gardées et partent avec leur formulation d'origine ; le suivi de tes MR continue sans nouveau
+relevé. Les conflits et demandes de changements déjà présents restent silencieux. La 0.4.0 refuse de
+lire le format 4, sans le modifier : pour y revenir, déplace le dossier d'état.
 
 La version 0.4.0 convertit l'état de la 0.3.0 au format 3 à son premier scan. Les alertes en attente
 sont gardées ; les approbations et fusions antérieures restent silencieuses. La 0.3.0 refuse de lire le
@@ -102,6 +139,8 @@ et laisse de côté les alertes en attente.
 
 ```sh
 plugin/bin/gitlab-mr-watch scan --host <hôte> --dry-run   # n'envoie et n'enregistre rien
+plugin/bin/gitlab-mr-watch scan --host <hôte> --dry-run \
+  --scope='{"projects":[{"path":"groupe/projet","everyone":true}],"pins":["groupe/autre!12"]}'
 plugin/bin/gitlab-mr-watch bots
 
 cargo test --locked

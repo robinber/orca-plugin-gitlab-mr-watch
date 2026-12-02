@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createEngine, makeExecutable, ownOrcaCommand } from './engine'
 import { report } from './fixtures'
+import { EMPTY_SCOPE } from './scope'
 
 const folders: string[] = []
 afterEach(() => {
@@ -34,13 +35,18 @@ async function failureOf(work: Promise<unknown>): Promise<string> {
   throw new Error('expected a failure')
 }
 
-const scan = { host: 'gitlab.example', botId: '', dryRun: false }
+const scan = { host: 'gitlab.example', botId: '', dryRun: false, scope: EMPTY_SCOPE }
 
 test('passes each option as one argument, whatever it holds', async () => {
   const path = script(`printf '%s\\n' "$@" > "$(dirname "$0")/argv"
 printf '%s' '${JSON.stringify(report())}'`)
   const engine = createEngine(path, '/x/orca')
-  await engine.scan({ host: 'h; touch pwned $(id)', botId: 'bot-a', dryRun: true })
+  await engine.scan({
+    host: 'h; touch pwned $(id)',
+    botId: 'bot-a',
+    dryRun: true,
+    scope: EMPTY_SCOPE
+  })
   assert.deepEqual(readFileSync(join(path, '../argv'), 'utf8').trim().split('\n'), [
     'scan',
     '--host=h; touch pwned $(id)',
@@ -49,6 +55,21 @@ printf '%s' '${JSON.stringify(report())}'`)
     '--bot-id=bot-a',
     '--dry-run'
   ])
+})
+
+test('passes a scope as one JSON argument, and none when it is empty', async () => {
+  const path = script(`printf '%s\\n' "$@" > "$(dirname "$0")/argv"
+printf '%s' '${JSON.stringify(report())}'`)
+  const engine = createEngine(path, null)
+  const scope = {
+    projects: [{ path: 'g/p', everyone: true, label: "a'b $(id)" }],
+    pins: ['g/q!3']
+  }
+  await engine.scan({ ...scan, scope })
+  const argv = readFileSync(join(path, '../argv'), 'utf8').trim().split('\n')
+  assert.deepEqual(argv.slice(3), [`--scope=${JSON.stringify(scope)}`])
+  await engine.scan(scan)
+  assert.deepEqual(readFileSync(join(path, '../argv'), 'utf8').trim().split('\n').length, 3)
 })
 
 test('a partial scan is a report, not a failure', async () => {

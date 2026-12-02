@@ -225,13 +225,37 @@ impl MrLink {
 }
 
 /// `group/project` path in the characters GitLab allows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-struct ProjectPath(String);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct ProjectPath(String);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("this is not a GitLab project path")]
-struct InvalidProjectPath;
+#[error("this is not a GitLab project path such as group/project")]
+pub(crate) struct InvalidProjectPath;
+
+impl ProjectPath {
+    /// The path as one segment of an API address: GitLab takes `group%2Fproject` for an id.
+    pub(crate) fn encoded(&self) -> String {
+        self.0.replace('/', "%2F")
+    }
+
+    /// Paths that differ only in case name the same project.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl From<ProjectPath> for String {
+    fn from(path: ProjectPath) -> Self {
+        path.0
+    }
+}
+
+impl fmt::Display for ProjectPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 impl FromStr for ProjectPath {
     type Err = InvalidProjectPath;
@@ -258,6 +282,121 @@ impl TryFrom<String> for ProjectPath {
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         text.parse()
+    }
+}
+
+/// A merge request named by its project path and number, as a person pins it: `group/project!12`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct Pin {
+    pub(crate) project: ProjectPath,
+    pub(crate) iid: MrIid,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("`{0}` is not a merge request such as group/project!12")]
+pub(crate) struct InvalidPin(String);
+
+impl Pin {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.iid == other.iid && self.project.is_same(&other.project)
+    }
+}
+
+impl FromStr for Pin {
+    type Err = InvalidPin;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = || InvalidPin(text.to_owned());
+        let (project, iid) = text.rsplit_once('!').ok_or_else(invalid)?;
+        let is_number = !iid.is_empty() && iid.bytes().all(|byte| byte.is_ascii_digit());
+        let iid = iid.parse().ok().filter(|iid| is_number && *iid > 0);
+        match (project.parse().ok(), iid) {
+            (Some(project), Some(iid)) => Ok(Self {
+                project,
+                iid: MrIid(iid),
+            }),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+impl TryFrom<String> for Pin {
+    type Error = InvalidPin;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<Pin> for String {
+    fn from(pin: Pin) -> Self {
+        pin.to_string()
+    }
+}
+
+impl fmt::Display for Pin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}!{}", self.project, self.iid)
+    }
+}
+
+/// A label name a person typed to narrow a listing. It goes to GitLab only, never to a bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct Label(String);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("a label has 1 to 255 characters, no comma and no control character")]
+pub(crate) struct InvalidLabel;
+
+impl Label {
+    /// The label as a query value, every byte but the unreserved ones percent-encoded.
+    pub(crate) fn encoded(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut encoded = String::with_capacity(self.0.len());
+        for byte in self.0.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push('%');
+                for half in [byte >> 4, byte & 0x0f] {
+                    encoded.push(char::from(HEX[usize::from(half)]));
+                }
+            }
+        }
+        encoded
+    }
+}
+
+impl FromStr for Label {
+    type Err = InvalidLabel;
+
+    /// A comma would split the label in two: GitLab reads the filter as a list.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let is_valid = text.trim() == text
+            && (1..=255).contains(&text.chars().count())
+            && !text.contains(',')
+            && !text.chars().any(char::is_control);
+        if is_valid {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(InvalidLabel)
+        }
+    }
+}
+
+impl TryFrom<String> for Label {
+    type Error = InvalidLabel;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<Label> for String {
+    fn from(label: Label) -> Self {
+        label.0
     }
 }
 
@@ -305,6 +444,86 @@ pub(crate) struct Pipeline {
 impl Pipeline {
     pub(crate) fn has_failed(&self) -> bool {
         self.status == "failed"
+    }
+}
+
+/// The life of a merge request as GitLab states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MrState {
+    Opened,
+    Merged,
+    Closed,
+}
+
+impl MrState {
+    /// `None` for `locked`, the short moment of a merge, and for states this version does not
+    /// know: neither concludes anything.
+    pub(crate) fn from_gitlab(state: &str) -> Option<Self> {
+        match state {
+            "opened" => Some(Self::Opened),
+            "merged" => Some(Self::Merged),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+}
+
+/// What a reading of one merge request tells, beyond its comments and approvals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MrDetail {
+    /// `None` when GitLab reports no author.
+    pub(crate) author: Option<UserId>,
+    /// `None` when GitLab gave a state that concludes nothing.
+    pub(crate) state: Option<MrState>,
+    pub(crate) pipeline: Option<Pipeline>,
+    /// `Some` only once GitLab has checked: a pending or contradictory check says nothing.
+    pub(crate) conflict: Option<bool>,
+}
+
+impl MrDetail {
+    /// Reads GitLab's mergeability fields. `has_conflicts` is false until `merge_status` is
+    /// `cannot_be_merged`, so it alone never proves the absence of a conflict.
+    pub(crate) fn conflict_from_gitlab(
+        merge_status: Option<&str>,
+        has_conflicts: Option<bool>,
+        detailed_merge_status: Option<&str>,
+    ) -> Option<bool> {
+        let confirmed = (merge_status == Some("cannot_be_merged") && has_conflicts == Some(true))
+            || detailed_merge_status == Some("conflict");
+        let cleared =
+            merge_status == Some("can_be_merged") || detailed_merge_status == Some("mergeable");
+        match (confirmed, cleared) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// A pinned merge request, read whole in one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedMr {
+    pub(crate) mr: MrRef,
+    pub(crate) detail: MrDetail,
+}
+
+/// A reviewer of a merge request and where their review stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reviewer {
+    pub(crate) user: UserId,
+    pub(crate) progress: ReviewProgress,
+    /// They asked for changes, and have not reviewed again since.
+    pub(crate) requests_changes: bool,
+}
+
+impl Reviewer {
+    pub(crate) fn from_gitlab(user: UserId, state: &str) -> Self {
+        Self {
+            user,
+            progress: ReviewProgress::from_gitlab(state),
+            requests_changes: state == "requested_changes",
+        }
     }
 }
 

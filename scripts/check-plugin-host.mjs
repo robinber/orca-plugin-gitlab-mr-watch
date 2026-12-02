@@ -183,8 +183,13 @@ case "$endpoint" in
   merge_requests*state=merged*) cat "$here/merged.ndjson" ;;
   merge_requests*author_id=1*) cat "$here/mr.json" ;;
   merge_requests*) ;;
+  projects/g%2Fsub%2Fp) echo '{"id":7}' ;;
+  projects/7/merge_requests?state=opened*) cat "$here/followed.json" ;;
+  projects/7/merge_requests/30/notes*) cat "$here/followed-notes.ndjson" ;;
+  projects/autre%2Fdepot/merge_requests/40) cat "$here/pinned.json" ;;
   */notes*) cat "$here/notes.ndjson" ;;
   */approvals) cat "$here/approvals.json" ;;
+  */reviewers*) ;;
   *) echo '{"head_pipeline":null}' ;;
 esac
 `
@@ -196,6 +201,28 @@ const MR = {
   web_url: 'https://gitlab.example/g/p/-/merge_requests/10',
   author: { id: 1, username: 'moi' },
   references: { full: 'g/p!10' }
+}
+/** Someone else's, in project `g/sub/p` (7), followed with all its merge requests. */
+const FOLLOWED_MR = {
+  ...MR,
+  id: 30,
+  iid: 30,
+  project_id: 7,
+  web_url: 'https://gitlab.example/g/sub/p/-/merge_requests/30',
+  author: { id: 5, username: 'marqueur-autre' },
+  labels: ['MARQUEUR-LABEL']
+}
+/** Someone else's, pinned in `autre/depot` (9), which GitLab found in conflict. */
+const PINNED_MR = {
+  ...FOLLOWED_MR,
+  id: 40,
+  iid: 40,
+  project_id: 9,
+  web_url: 'https://gitlab.example/autre/depot/-/merge_requests/40',
+  state: 'opened',
+  head_pipeline: null,
+  merge_status: 'cannot_be_merged',
+  has_conflicts: true
 }
 const FAKE_ORCA = `#!/bin/sh
 here=$(dirname "$0")
@@ -227,6 +254,9 @@ function simulation() {
   write('merged.ndjson', '')
   write('approvals.json', JSON.stringify({ approved: true, approved_by: [] }))
   write('mr.json', JSON.stringify(MR))
+  write('followed.json', JSON.stringify(FOLLOWED_MR))
+  write('followed-notes.ndjson', '')
+  write('pinned.json', JSON.stringify(PINNED_MR))
   const pids = (name) =>
     existsSync(join(folder, name))
       ? readFileSync(join(folder, name), 'utf8').trim().split('\n').map(Number)
@@ -498,6 +528,90 @@ async function checkSettings() {
   }
 }
 
+/** Projects and pins chosen in the panel, as the worker hands them to the engine. */
+async function checkScope() {
+  const sim = simulation()
+  const data = {
+    settings: { ...defaultSettings(), gitlabHost: 'gitlab.example', botId: 'bot-simule' },
+    storage: {}
+  }
+  const read = (name) => readFileSync(join(sim.folder, name), 'utf8')
+  const scope = {
+    projects: [{ path: 'g/sub/p', everyone: true, label: 'type::bug' }],
+    pins: ['autre/depot!40']
+  }
+  let worker
+  try {
+    worker = await startWorker(sim.root, data)
+    await until('first scan', () => worker.views.find((each) => each.lastScan && !each.running))
+    await assert.rejects(
+      worker.panel('scope.save', { host: OTHER_HOST, scope }),
+      /L'hôte GitLab a changé/
+    )
+    const wrong = { ...scope, pins: ['x'] }
+    await assert.rejects(worker.panel('scope.save', { host: 'gitlab.example', scope: wrong }))
+    assert.equal(data.storage.scopes, undefined)
+    sim.write('glab.log', '')
+    const saved = await worker.panel('scope.save', { host: 'gitlab.example', scope })
+    assert.deepEqual(saved.scope, scope)
+    assert.deepEqual(data.storage.scopes, { 'gitlab.example': scope })
+    assert.equal(read('glab.log'), '', 'saving reads nothing')
+    passed('a scope is checked against the host in use and saved without reading GitLab')
+
+    // Once a project is named, the user's own count only there: their merge request is elsewhere.
+    assert.match(
+      await worker.command('scan-now'),
+      /0 MR, 0 à relire, 2 autres suivies, 0 alerte envoyée\. Premier relevé/
+    )
+    const { lastScan } = await worker.panel('watch.get')
+    assert.deepEqual(lastScan.attention, [
+      {
+        reference: 'autre/depot!40',
+        url: 'https://gitlab.example/autre/depot/-/merge_requests/40',
+        problems: ['conflit de fusion']
+      }
+    ])
+    const calls = read('glab.log')
+    for (const endpoint of [
+      'projects/g%2Fsub%2Fp',
+      'projects/7/merge_requests?state=opened&labels=type%3A%3Abug&',
+      'projects/autre%2Fdepot/merge_requests/40'
+    ]) {
+      assert.ok(calls.includes(endpoint), `${endpoint} in ${calls}`)
+    }
+    assert.equal(existsSync(join(sim.folder, 'sent.log')), false)
+    passed('the next scan reads the project and the pin by their encoded paths, silently at first')
+
+    sim.write(
+      'followed-notes.ndjson',
+      JSON.stringify({
+        id: 300,
+        system: false,
+        body: 'MARQUEUR-NOTE',
+        author: { id: 2, username: 'a' }
+      })
+    )
+    assert.match(await worker.command('scan-now'), /1 alerte envoyée/)
+    const sent = read('sent.log')
+    assert.ok(sent.includes('--subject\nGitLab projet 7 MR !30 : 1 nouveau commentaire\n'), sent)
+    assert.ok(sent.includes('une merge request que ton propriétaire suit.\n'), sent)
+    assert.doesNotMatch(sent, /marqueur|type::bug/i)
+    passed('news of a followed merge request of someone else reaches the bot, without GitLab text')
+
+    await worker.stop()
+    worker = await startWorker(sim.root, data)
+    assert.deepEqual((await worker.panel('watch.get')).scope, scope)
+    await worker.panel('scope.save', { host: 'gitlab.example', scope: { projects: [], pins: [] } })
+    sim.write('glab.log', '')
+    assert.match(await worker.command('scan-now'), /1 MR, 0 à relire, 0 alerte envoyée\./)
+    assert.doesNotMatch(read('glab.log'), /projects\/7\/|autre%2Fdepot/)
+    passed('the scope survives a restart, and emptying it stops reading what it named')
+  } finally {
+    await worker?.stop()
+    rmSync(sim.folder, { recursive: true, force: true })
+  }
+}
+
 if (process.versions.electron) {
   execFileSync(join(PLUGIN, 'bin/gitlab-mr-watch'), ['--version'])
   const real = process.argv.indexOf('--real')
@@ -508,6 +622,7 @@ if (process.versions.electron) {
     await checkSimulated()
     await checkApprovalsAndMerges()
     await checkSettings()
+    await checkScope()
   }
 } else {
   // Orca's IPC serialization needs the same runtime on both ends.

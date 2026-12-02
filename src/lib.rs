@@ -1,4 +1,5 @@
-//! Watches a user's GitLab merge requests and hands new activity to an Orca bot.
+//! Watches GitLab merge requests and hands new activity to an Orca bot: the user's own, those
+//! they review, those of the projects they follow and those they pin.
 //!
 //! The crate backs one binary. GitLab is only ever read, through `glab api --method GET`;
 //! Orca is reached through its own CLI. [`run`] is the whole public surface.
@@ -12,6 +13,7 @@ mod orca;
 mod process;
 mod report;
 mod scan;
+mod scope;
 mod store;
 mod timestamp;
 mod tools;
