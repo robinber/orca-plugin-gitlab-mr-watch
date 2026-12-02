@@ -298,7 +298,7 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
  * again is shown as last known rather than dropped, and what the list leaves out is counted.
  */
 function ToHandle({ report }: { report: ScanReport }) {
-  const attention = report.attention ?? []
+  const { attention } = report
   if (attention.length === 0) {
     return null
   }

@@ -77,10 +77,13 @@ printf '%s' '${JSON.stringify(report())}'`)
   ])
 })
 
-test('a partial scan is a report, not a failure', async () => {
+test('a partial scan is a report, not a failure, unless the panel could not show it', async () => {
   const partial = report({ status: 'partial', errors: ['e'] })
   const engine = createEngine(script(`printf '%s' '${JSON.stringify(partial)}'; exit 3`), null)
   assert.equal((await engine.scan(scan)).status, 'partial')
+  const { attention: _, ...unshown } = partial
+  const old = createEngine(script(`printf '%s' '${JSON.stringify(unshown)}'; exit 3`), null)
+  assert.equal(await failureOf(old.scan(scan)), 'code de sortie 3')
 })
 
 test('explains a missing engine, a refused setting and a crash', async () => {

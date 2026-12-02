@@ -1,6 +1,6 @@
 // The worker's whole job: run the engine on time or on demand, one scan at a time, and show it.
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Engine } from './engine'
+import { type Engine, isScanReport } from './engine'
 import type { ScanMode, ScanReport, SettingsChange, WatchView } from './protocol'
 import { checkScope, DEFAULT_SCOPE, isDefaultScope, type Scope } from './scope'
 import {
@@ -268,10 +268,10 @@ function failedReport(host: string, mode: ScanMode, error: string): ScanReport {
 function lastKnownAttention(
   previous: ScanReport | null
 ): Pick<ScanReport, 'attention' | 'attentionTotal' | 'attentionAt'> {
-  const attention = (previous?.attention ?? []).map((item) => ({ ...item, stale: true }))
-  if (!previous || attention.length === 0) {
+  if (!previous || previous.attention.length === 0) {
     return { attention: [], attentionTotal: 0 }
   }
+  const attention = previous.attention.map((item) => ({ ...item, stale: true }))
   return {
     attention,
     attentionTotal: Math.max(previous.attentionTotal ?? 0, attention.length),
@@ -300,19 +300,9 @@ function asScopes(value: unknown): Record<string, Scope> {
   return kept
 }
 
-/** Version 0.2.0 saved a single report. */
+/** Keeps the reports that can still be shown; the next scan of their host replaces the others. */
 function asReports(value: unknown): ScanReport[] {
-  return (Array.isArray(value) ? value : [value]).filter(isReport)
-}
-
-function isReport(value: unknown): value is ScanReport {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'status' in value &&
-    'finishedAt' in value &&
-    'host' in value
-  )
+  return Array.isArray(value) ? value.filter(isScanReport) : []
 }
 
 function describe(error: unknown): string {

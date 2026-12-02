@@ -54,7 +54,7 @@ async function plugin(
   const host = mockHost({
     settings: { gitlabHost: options.gitlabHost ?? HOST, intervalMinutes: 5, botId: '' },
     storage: {
-      ...(options.lastScan ? { lastScan: options.lastScan } : {}),
+      ...(options.lastScan ? { lastScan: [options.lastScan] } : {}),
       ...(options.scopes ? { scopes: options.scopes } : {})
     }
   })
@@ -185,17 +185,8 @@ test('what still needs attention is listed with its problems and link', async ()
   assert.equal(shown.find({ type: 'Card', label: 'À traiter' }), null)
 })
 
-test('a report of version 0.4.0, without what came later, still shows', async () => {
-  const old = report()
-  delete old.followed
-  delete old.attention
-  const { panel: shown } = await plugin({ lastScan: old })
-  assert.ok(shown.find({ text: /3 MR, 1 à relire, 0 alerte envoyée\./ }))
-  assert.equal(shown.find({ type: 'Card', label: 'À traiter' }), null)
-  assert.deepEqual(DEFAULT_SCOPE, { projects: [], pins: [], excludeArchived: true })
-})
-
 test('archived projects are left out by default, and the choice is kept per host on its own', async () => {
+  assert.deepEqual(DEFAULT_SCOPE, { projects: [], pins: [], excludeArchived: true })
   // Saved by 0.5.0, without the choice: archived projects are left out all the same.
   const old = { projects: [], pins: ['g/q!3'] }
   const { panel: shown, host, scans } = await plugin({ lastScan: report(), scopes: { [HOST]: old } })

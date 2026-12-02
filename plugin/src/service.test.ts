@@ -50,13 +50,13 @@ async function start(
   engine: Engine,
   options: {
     settings?: Record<string, string | number>
-    lastScan?: ScanReport | ScanReport[]
+    lastScan?: ScanReport
     storage?: Record<string, unknown>
     results?: Record<string, unknown>
   } = {}
 ) {
   const storage = {
-    ...(options.lastScan ? { lastScan: options.lastScan } : {}),
+    ...(options.lastScan ? { lastScan: [options.lastScan] } : {}),
     ...options.storage
   }
   const host = mockHost({
@@ -134,7 +134,7 @@ test('a dry run keeps the last real scan', async () => {
   const after = await mounted.request('watch.get')
   assert.equal(after.lastScan?.finishedAt, 1_000)
   assert.equal(after.lastDryRun?.dryRun, true)
-  assert.deepEqual(mounted.host.data().storage, { lastScan })
+  assert.deepEqual(mounted.host.data().storage, { lastScan: [lastScan] })
 })
 
 test('a failing engine is shown and keeps the count of waiting alerts', async () => {
@@ -420,7 +420,7 @@ test('each host keeps its own last scan and count of waiting alerts', async () =
   await mounted.deactivate()
   const restarted = await start(fakeEngine(), {
     settings: { gitlabHost: OTHER },
-    lastScan: stored
+    storage: { lastScan: stored }
   })
   const view = await restarted.request('watch.get')
   assert.deepEqual(view.lastScan?.errors, ['glab : HTTP 401'])
@@ -493,16 +493,86 @@ test('a setting outside the range, or in capitals, is read safely', async () => 
   }
 })
 
-test('the last scan version 0.2.0 stored is still shown and then kept beside the others', async () => {
-  const engine = fakeEngine()
-  const lastScan = report({ pending: 1 })
-  const mounted = await start(engine, { settings: { gitlabHost: OTHER }, lastScan })
-  assert.equal((await mounted.request('watch.get')).lastScan, null)
-  await mounted.request('watch.scan', { mode: 'live' })
-  engine.started[0]?.finish(report({ host: OTHER }))
-  await settle()
-  const back = await mounted.request('settings.save', { host: HOST })
-  assert.deepEqual(back.lastScan, lastScan)
+test('a stored report that cannot be shown is set aside, and the worker still starts', async () => {
+  const { alerts: _alerts, ...withoutAlerts } = report()
+  const { followed: _followed, attention: _attention, ...ofVersion040 } = report()
+  const unreadable = [
+    withoutAlerts,
+    ofVersion040,
+    report({ alerts: [{ reference: 'g/p!10', url: null, delivery: 'sent' }] as never }),
+    report({ attention: [{ reference: 'g/p!10', url: null }] as never }),
+    report({ status: 'unknown' as never })
+  ]
+  // A single report, as version 0.2.0 stored it, is not a list of them.
+  for (const lastScan of [unreadable, report()]) {
+    const mounted = await start(fakeEngine(), { storage: { lastScan } })
+    assert.equal((await mounted.request('watch.get')).lastScan, null)
+    assert.match(String(statusBar(mounted).at(-1)?.['tooltip']), /aucun scan/)
+    await mounted.deactivate()
+  }
+})
+
+test('the reports 0.5.0 and 0.6.0 stored are shown, a failed scan with its last list too', async () => {
+  const printed: ScanReport = {
+    status: 'partial',
+    dryRun: false,
+    host: HOST,
+    finishedAt: 1_000,
+    user: 'moi',
+    baseline: false,
+    authored: 2,
+    reviews: 1,
+    followed: 1,
+    alerts: [
+      {
+        reference: 'g/p!10',
+        url: 'https://gitlab.example/g/p/-/merge_requests/10',
+        headlines: ['1 nouveau commentaire'],
+        delivery: 'pending'
+      }
+    ],
+    attention: [{ reference: 'g/p!10', url: null, problems: ['conflit de fusion'], stale: false }],
+    attentionTotal: 1,
+    pending: 1,
+    recipient: { state: 'missing', id: 'bot-a' },
+    errors: ['envoi de g/p!10 : refusé']
+  }
+  // The first build of 0.5.0 did not count what it listed, nor tell what it could not read again.
+  const first: ScanReport = {
+    ...printed,
+    status: 'ok',
+    host: 'premier.example',
+    attention: [{ reference: 'g/p!10', url: null, problems: ['review attendue'] }],
+    pending: 0,
+    recipient: { state: 'available', id: 'bot-a', name: 'A' },
+    errors: []
+  }
+  delete first.attentionTotal
+  const failed: ScanReport = {
+    status: 'failed',
+    dryRun: false,
+    host: 'echec.example',
+    finishedAt: 2_000,
+    user: null,
+    baseline: false,
+    authored: 0,
+    reviews: 0,
+    followed: 0,
+    alerts: [],
+    attention: [{ reference: 'g/p!10', url: null, problems: ['conflit de fusion'], stale: true }],
+    attentionTotal: 3,
+    attentionAt: 1_000,
+    pending: 1,
+    recipient: { state: 'notSelected' },
+    errors: ['glab : HTTP 401']
+  }
+  const stored = [printed, first, failed]
+  const mounted = await start(fakeEngine(), { storage: { lastScan: stored } })
+  for (const lastScan of stored) {
+    const view = await mounted.request('settings.save', { host: lastScan.host })
+    assert.deepEqual(view.lastScan, lastScan)
+  }
+  assert.deepEqual(mounted.refusals, [])
 })
 
 const SCOPE = {

@@ -17,8 +17,8 @@ export type Attention = {
   reference: string
   url: string | null
   problems: string[]
-  /** The scan could not read it again: its problems are the last ones known. Missing before
-   *  0.5.0. */
+  /** The scan could not read it again: its problems are the last ones known. Missing from the
+   *  reports of the first build of 0.5.0. */
   stale?: boolean
 }
 
@@ -37,13 +37,13 @@ export type ScanReport = {
   baseline: boolean
   authored: number
   reviews: number
-  /** Merge requests followed beside the user's own and reviews: of followed projects, pinned.
-   *  Missing from the reports of version 0.4.0. */
-  followed?: number
+  /** Merge requests followed beside the user's own and reviews: of followed projects, pinned. */
+  followed: number
   alerts: Alert[]
-  /** Missing from the reports of version 0.4.0. The user's own and reviews come first. */
-  attention?: Attention[]
-  /** How many merge requests need the person, listed or not. Missing before 0.5.0. */
+  /** The user's own and reviews come first. */
+  attention: Attention[]
+  /** How many merge requests need the person, listed or not. Missing from the reports of the
+   *  first build of 0.5.0. */
   attentionTotal?: number
   /** Set by the worker when a failed scan keeps the list of an earlier one: when that one ended. */
   attentionAt?: number

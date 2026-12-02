@@ -140,15 +140,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-function isScanReport(value: unknown): value is ScanReport {
+const STATUSES: readonly unknown[] = ['ok', 'partial', 'failed', 'busy']
+const NUMBERS = ['finishedAt', 'authored', 'reviews', 'followed', 'pending'] as const
+
+/**
+ * Whether a report the engine printed, or that this worker or an earlier one stored, holds what
+ * the worker and the panel read of it.
+ */
+export function isScanReport(value: unknown): value is ScanReport {
   return (
     isRecord(value) &&
-    typeof value['status'] === 'string' &&
-    typeof value['finishedAt'] === 'number' &&
-    Array.isArray(value['alerts']) &&
+    STATUSES.includes(value['status']) &&
+    typeof value['host'] === 'string' &&
+    NUMBERS.every((key) => typeof value[key] === 'number') &&
+    isListOf(value['alerts'], (alert) => Array.isArray(alert['headlines'])) &&
+    isListOf(value['attention'], (item) => Array.isArray(item['problems'])) &&
     Array.isArray(value['errors']) &&
+    value['errors'].every((error) => typeof error === 'string') &&
     isRecord(value['recipient'])
   )
+}
+
+function isListOf(value: unknown, isItem: (item: Record<string, unknown>) => boolean): boolean {
+  return Array.isArray(value) && value.every((item) => isRecord(item) && isItem(item))
 }
 
 function isBotList(value: unknown): value is { bots: Bot[] } {

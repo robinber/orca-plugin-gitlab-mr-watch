@@ -152,8 +152,24 @@ async function checkRealTools(host) {
   const hadState = existsSync(state)
   // A scan that just ended keeps the periodic one away.
   const settings = { ...defaultSettings(), gitlabHost: host }
-  const lastScan = { status: 'ok', host, finishedAt: Date.now(), alerts: [], errors: [], pending: 0 }
-  const worker = await startWorker(PLUGIN, { settings, storage: { lastScan } })
+  const lastScan = {
+    status: 'ok',
+    dryRun: false,
+    host,
+    finishedAt: Date.now(),
+    user: null,
+    baseline: false,
+    authored: 0,
+    reviews: 0,
+    followed: 0,
+    alerts: [],
+    attention: [],
+    attentionTotal: 0,
+    pending: 0,
+    recipient: { state: 'notSelected' },
+    errors: []
+  }
+  const worker = await startWorker(PLUGIN, { settings, storage: { lastScan: [lastScan] } })
   try {
     const { bots } = await worker.panel('bots.list')
     assert.ok(bots.every((bot) => typeof bot.id === 'string' && typeof bot.name === 'string'))

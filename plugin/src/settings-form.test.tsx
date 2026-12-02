@@ -51,7 +51,7 @@ async function plugin(
   }
   const host = mockHost({
     settings: { gitlabHost: HOST, intervalMinutes: 5, botId: 'id-bravo', ...settings },
-    storage: lastScan ? { lastScan } : {}
+    storage: lastScan ? { lastScan: [lastScan] } : {}
   })
   let service: Service | undefined
   // Being on the same host, it answers the panel's requests.

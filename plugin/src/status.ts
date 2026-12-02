@@ -48,8 +48,8 @@ export function summary(report: ScanReport): string {
   const count = (delivery: string): number =>
     report.alerts.filter((alert) => alert.delivery === delivery).length
   const parts = [`${report.authored} MR`, `${report.reviews} à relire`]
-  if ((report.followed ?? 0) > 0) {
-    parts.push(plural(report.followed ?? 0, 'autre suivie', 'autres suivies'))
+  if (report.followed > 0) {
+    parts.push(plural(report.followed, 'autre suivie', 'autres suivies'))
   }
   if (report.dryRun) {
     parts.push(plural(count('dryRun'), 'alerte à envoyer', 'alertes à envoyer'))
