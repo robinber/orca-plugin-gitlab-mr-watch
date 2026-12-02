@@ -34,8 +34,11 @@ pub(crate) struct ScanReport {
     /// Open merge requests of others watched through a followed project or a pin.
     pub(crate) followed: usize,
     pub(crate) alerts: Vec<AlertReport>,
-    /// What needs the user now, already told or not: for the panel, never for a bot.
+    /// What needs the user now, already told or not: for the panel, never for a bot. Theirs come
+    /// first; beyond [`crate::watch::ATTENTION_LIMIT`], the rest is only counted.
     pub(crate) attention: Vec<AttentionReport>,
+    /// How many merge requests need the user, listed or not.
+    pub(crate) attention_total: usize,
     /// Alerts kept for a later scan.
     pub(crate) pending: usize,
     pub(crate) recipient: Recipient,
@@ -61,6 +64,8 @@ pub(crate) struct AttentionReport {
     pub(crate) reference: String,
     pub(crate) url: Option<String>,
     pub(crate) problems: Vec<String>,
+    /// This scan could not read it again: the problems are the last ones known.
+    pub(crate) stale: bool,
 }
 
 #[derive(Debug, Serialize)]

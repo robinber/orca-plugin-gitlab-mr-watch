@@ -1,5 +1,6 @@
 //! Scans against an in-memory GitLab and Orca, with a real state folder.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -33,6 +34,8 @@ struct FakeGitLab {
     merged_ids: BTreeSet<u64>,
     /// Merge requests GitLab says cannot merge because of a conflict.
     conflicts: BTreeSet<u64>,
+    /// Merge requests whose unresolved discussions block the merge.
+    blocking: BTreeSet<u64>,
     /// Requests that fail: `user`, `authored`, `reviews`, `merged`, `project g/p`, `open 7`,
     /// `pin g/p!10`, `notes 10`, `detail 10`, `approvals 10`, `reviewers 20`.
     down: BTreeSet<String>,
@@ -240,6 +243,7 @@ impl FakeGitLab {
             state: Some(self.state(mr)),
             pipeline: pipeline.clone(),
             conflict: Some(self.conflicts.contains(&mr.id.0)),
+            blocking_discussions: Some(self.blocking.contains(&mr.id.0)),
         }
     }
 }
@@ -388,6 +392,8 @@ struct Bench {
     gitlab: FakeGitLab,
     scope: Scope,
     cancel: Cancel,
+    /// The time of the last scan; each one comes a minute later.
+    clock: Cell<u64>,
 }
 
 impl Bench {
@@ -403,6 +409,7 @@ impl Bench {
             },
             scope: Scope::default(),
             cancel: Cancel::default(),
+            clock: Cell::new(0),
         };
         let report = bench.scan(&FakeOrca::default(), None, Mode::Live);
         assert!(report.baseline);
@@ -418,6 +425,8 @@ impl Bench {
         mode: Mode,
     ) -> Result<ScanReport, ScanError> {
         let bot = bot.map(|id| id.parse::<BotId>().unwrap());
+        let now_ms = self.clock.get() + 60_000;
+        self.clock.set(now_ms);
         Scan {
             gitlab: &self.gitlab,
             orca,
@@ -426,7 +435,7 @@ impl Bench {
             scope: &self.scope,
             bot: bot.as_ref(),
             mode,
-            now_ms: 1_000,
+            now_ms,
             cancel: &self.cancel,
         }
         .run()
@@ -602,6 +611,8 @@ fn an_attempt_that_landed_is_not_sent_to_another_bot() {
 fn an_attempt_of_unknown_outcome_waits_until_orca_can_tell() {
     let (bench, request_id) = after_refused_attempt();
     let before = bench.saved();
+    // At the same time, so the scan has nothing of its own to record.
+    bench.clock.set(bench.clock.get() - 60_000);
     let orca = FakeOrca {
         lookup_is_down: true,
         ..available()
@@ -741,6 +752,7 @@ fn a_failed_first_listing_of_merges_makes_the_next_one_the_first() {
         },
         scope: Scope::default(),
         cancel: Cancel::default(),
+        clock: Cell::new(0),
     };
     let orca = available();
     let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
@@ -772,6 +784,7 @@ fn upgrading_from(state: &str, gitlab: FakeGitLab) -> Bench {
         gitlab,
         scope: Scope::default(),
         cancel: Cancel::default(),
+        clock: Cell::new(0),
     };
     let folder = bench.dir.path().join("gitlab.example/1");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1033,6 +1046,7 @@ fn a_dry_run_before_any_scan_leaves_no_trace() {
         gitlab: FakeGitLab::default(),
         scope: Scope::default(),
         cancel: Cancel::default(),
+        clock: Cell::new(0),
     };
     let report = bench.scan(&available(), Some(BOT_A), Mode::DryRun);
     assert!(report.baseline);
@@ -1287,4 +1301,281 @@ fn a_project_gitlab_cannot_find_is_reported_and_asked_again() {
     assert_eq!(report.alerts.len(), 0, "what came meanwhile is history");
     bench.comment(103);
     assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 1);
+}
+
+// Review requests in the projects named, blocking discussions, and what needs the user.
+
+fn headlines(report: &ScanReport) -> Vec<Vec<String>> {
+    report
+        .alerts
+        .iter()
+        .map(|alert| alert.headlines.clone())
+        .collect()
+}
+
+fn reads_of(calls: &[String], id: u64) -> Vec<String> {
+    let suffix = format!(" {id}");
+    calls
+        .iter()
+        .filter(|call| call.ends_with(&suffix))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_review_request_in_a_project_named_is_followed_whole_until_it_is_withdrawn() {
+    let mut bench = scoped(r#"{"projects":[{"path":"groupe/projet"}]}"#);
+    bench.gitlab.others = vec![(open(20, 5), vec![note_by(200, 5)], None)];
+    bench.gitlab.reviews = vec![(open(20, 5), ReviewProgress::Awaiting)];
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["demande de review"]]);
+    assert_eq!(
+        reads_of(&bench.gitlab.take_calls(), 20),
+        ["detail 20", "notes 20", "approvals 20", "reviewers 20"],
+        "read whole, and its past is history"
+    );
+    orca.take_sent();
+
+    bench.gitlab.others[0].1.push(note_by(201, 5));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["1 nouveau commentaire"]]);
+    let sent = orca.take_sent();
+    assert_eq!(
+        sent[0].subject,
+        "GitLab projet 3 MR !20 : 1 nouveau commentaire"
+    );
+    assert!(sent[0].body.contains("a ouverte ou doit relire.\n"));
+
+    bench.gitlab.others[0].2 = Some(failed(6));
+    bench.gitlab.conflicts = [20].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(
+        headlines(&report),
+        [["pipeline 6 en échec", "conflit de fusion"]]
+    );
+    assert_eq!(
+        report.attention[0].problems,
+        [
+            "review attendue",
+            "pipeline 6 en échec",
+            "conflit de fusion"
+        ]
+    );
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+    bench.gitlab.approve(20, me().id.0, 50);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(
+        report.alerts.len(),
+        0,
+        "the user's own approval is not news"
+    );
+    bench.gitlab.approve(20, 6, 51);
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["1 nouvelle approbation"]]);
+
+    // No longer asked: neither read nor shown, whatever happens to it.
+    bench.gitlab.reviews.clear();
+    bench.gitlab.others[0].1.push(note_by(202, 5));
+    bench.gitlab.take_calls();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.alerts.len(), report.attention.len()), (0, 0));
+    bench.gitlab.others[0].1.push(note_by(203, 5));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.alerts.len(), report.attention.len()), (0, 0));
+    assert_eq!(reads_of(&bench.gitlab.take_calls(), 20), [] as [String; 0]);
+
+    // Asked again: what came meanwhile is history.
+    bench.gitlab.reviews = vec![(open(20, 5), ReviewProgress::Awaiting)];
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["demande de review"]]);
+    bench.gitlab.others[0].1.push(note_by(204, 5));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["1 nouveau commentaire"]]);
+}
+
+#[test]
+fn a_review_request_withdrawn_stays_followed_through_its_pin() {
+    let mut bench =
+        scoped(r#"{"projects":[{"path":"groupe/projet"}],"pins":["groupe/projet!20"]}"#);
+    bench.gitlab.others = vec![(open(20, 5), vec![note_by(200, 5)], None)];
+    bench.gitlab.reviews = vec![(open(20, 5), ReviewProgress::Awaiting)];
+    let orca = available();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    bench.gitlab.reviews.clear();
+    bench.gitlab.others[0].1.push(note_by(201, 5));
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["1 nouveau commentaire"]]);
+    let sent = orca.take_sent();
+    assert!(
+        sent.last()
+            .unwrap()
+            .body
+            .contains("que ton propriétaire suit.\n"),
+        "followed, no longer asked"
+    );
+}
+
+#[test]
+fn without_a_project_named_a_review_request_is_read_for_the_review_only() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.others = vec![(open(20, 5), vec![note_by(200, 5)], Some(failed(6)))];
+    bench.gitlab.reviews = vec![(open(20, 5), ReviewProgress::Awaiting)];
+    bench.gitlab.take_calls();
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(headlines(&report), [["demande de review"]]);
+    assert_eq!(report.attention[0].problems, ["review attendue"]);
+    bench.gitlab.others[0].1.push(note_by(201, 5));
+    assert_eq!(bench.scan(&orca, Some(BOT_A), Mode::Live).alerts.len(), 0);
+    let calls = bench.gitlab.take_calls();
+    assert_eq!(reads_of(&calls, 20), ["reviewers 20", "reviewers 20"]);
+}
+
+#[test]
+fn blocking_discussions_are_news_when_they_appear_and_again_when_they_come_back() {
+    let mut bench = Bench::after_baseline();
+    let orca = available();
+    bench.gitlab.blocking = [10].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(
+        headlines(&report),
+        [["discussions à résoudre avant la fusion"]]
+    );
+    assert_eq!(
+        report.attention[0].problems,
+        ["discussions à résoudre avant la fusion"]
+    );
+    let sent = orca.take_sent();
+    assert!(
+        sent[0]
+            .body
+            .contains("--method GET projects/3/merge_requests/10/discussions\n"),
+        "{}",
+        sent[0].body
+    );
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(
+        (report.alerts.len(), report.attention.len()),
+        (0, 1),
+        "told once"
+    );
+
+    bench.gitlab.blocking.clear();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.alerts.len(), report.attention.len()), (0, 0));
+    bench.gitlab.blocking = [10].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(
+        headlines(&report),
+        [["discussions à résoudre avant la fusion"]]
+    );
+}
+
+#[test]
+fn a_state_without_blocking_discussions_reads_them_silently_first() {
+    let bench = Bench::after_baseline();
+    // Format 4 before blocking discussions were read.
+    let mut saved: serde_json::Value = serde_json::from_slice(&bench.saved()).unwrap();
+    let watched = saved["state"]["watched"].as_object_mut().unwrap();
+    for entry in watched.values_mut() {
+        let entry = entry.as_object_mut().unwrap();
+        assert!(entry.remove("blocking_discussions").is_some());
+        assert!(entry.remove("present").is_some());
+    }
+    let mut gitlab = std::mem::take(&mut Bench::after_baseline().gitlab);
+    gitlab.blocking = [10].into();
+    let bench = upgrading_from(&saved.to_string(), gitlab);
+    let orca = available();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!((report.status, report.alerts.len()), (Status::Ok, 0));
+    assert_eq!(
+        report.attention[0].problems,
+        ["discussions à résoudre avant la fusion"]
+    );
+}
+
+#[test]
+fn what_needs_the_user_stays_shown_as_last_known_when_it_cannot_be_read() {
+    let mut bench = scoped(r#"{"pins":["autre/depot!40"]}"#);
+    bench.gitlab.authored[0].2 = Some(failed(7));
+    bench.gitlab.others = vec![(open_in(40, 5, "autre/depot"), Vec::new(), None)];
+    bench.gitlab.conflicts = [40].into();
+    let orca = available();
+    let shown = |report: &ScanReport| -> Vec<(String, bool)> {
+        report
+            .attention
+            .iter()
+            .map(|item| (item.reference.clone(), item.stale))
+            .collect()
+    };
+    let fresh = vec![
+        ("groupe/projet!10".to_owned(), false),
+        ("autre/depot!40".to_owned(), false),
+    ];
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(shown(&report), fresh, "theirs first");
+
+    for down in ["authored", "pin autre/depot!40", "detail 10", "notes 10"] {
+        bench.gitlab.down = [down.to_owned()].into();
+        let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+        assert_eq!(report.status, Status::Partial, "{down}");
+        let stale_one = usize::from(down.ends_with("40"));
+        let mut expected = fresh.clone();
+        expected[stale_one].1 = true;
+        assert_eq!(shown(&report), expected, "{down}");
+        assert_eq!(report.attention[stale_one].problems.len(), 1, "{down}");
+    }
+    bench.gitlab.down.clear();
+    assert_eq!(shown(&bench.scan(&orca, Some(BOT_A), Mode::Live)), fresh);
+
+    // Gone from a listing that tells, resolved, or no longer followed: not shown.
+    bench.gitlab.close(10);
+    bench.gitlab.conflicts.clear();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(shown(&report), []);
+    bench.gitlab.conflicts = [40].into();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    bench.scope = Scope::default();
+    bench.gitlab.down = ["authored".to_owned()].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(shown(&report), [], "the pin was removed, the MR closed");
+}
+
+#[test]
+fn a_review_awaited_stays_shown_as_last_known_when_the_listing_fails() {
+    let mut bench = Bench::after_baseline();
+    bench.gitlab.others = vec![(open(20, 5), Vec::new(), None)];
+    bench.gitlab.reviews = vec![(open(20, 5), ReviewProgress::Awaiting)];
+    let orca = available();
+    bench.scan(&orca, Some(BOT_A), Mode::Live);
+    bench.gitlab.down = ["reviews".to_owned()].into();
+    let report = bench.scan(&orca, Some(BOT_A), Mode::Live);
+    assert_eq!(report.attention.len(), 1);
+    assert!(report.attention[0].stale);
+    bench.gitlab.down.clear();
+    bench.gitlab.reviews.clear();
+    assert_eq!(
+        bench.scan(&orca, Some(BOT_A), Mode::Live).attention.len(),
+        0
+    );
+}
+
+#[test]
+fn beyond_the_limit_the_report_counts_what_it_does_not_list_and_lists_theirs_first() {
+    let mut bench = scoped(r#"{"projects":[{"path":"groupe/projet","everyone":true}]}"#);
+    bench.gitlab.others = vec![(open(5, 5), Vec::new(), Some(failed(5)))];
+    bench.gitlab.authored = (1000..1000 + ATTENTION_LIMIT as u64)
+        .map(|id| (open(id, 1), Vec::new(), Some(failed(id))))
+        .collect();
+    let report = bench.scan(&FakeOrca::default(), None, Mode::DryRun);
+    assert_eq!(report.attention_total, ATTENTION_LIMIT + 1);
+    assert_eq!(report.attention.len(), ATTENTION_LIMIT);
+    assert!(
+        report
+            .attention
+            .iter()
+            .all(|item| item.reference != "groupe/projet!5"),
+        "the merge request of someone else comes last"
+    );
 }

@@ -479,6 +479,9 @@ pub(crate) struct MrDetail {
     pub(crate) pipeline: Option<Pipeline>,
     /// `Some` only once GitLab has checked: a pending or contradictory check says nothing.
     pub(crate) conflict: Option<bool>,
+    /// Whether discussions the project requires resolved still hold the merge back. `Some` only
+    /// when GitLab says so: a missing or contradictory answer says nothing.
+    pub(crate) blocking_discussions: Option<bool>,
 }
 
 impl MrDetail {
@@ -493,6 +496,25 @@ impl MrDetail {
             || detailed_merge_status == Some("conflict");
         let cleared =
             merge_status == Some("can_be_merged") || detailed_merge_status == Some("mergeable");
+        match (confirmed, cleared) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Reads whether unresolved discussions block the merge. `blocking_discussions_resolved` is
+    /// true when the project does not require them resolved, so false always means a blocking
+    /// one. `detailed_merge_status` names only the first check that fails, so another failing
+    /// check never clears them; `mergeable` does, as every check passed.
+    pub(crate) fn blocking_from_gitlab(
+        blocking_discussions_resolved: Option<bool>,
+        detailed_merge_status: Option<&str>,
+    ) -> Option<bool> {
+        let confirmed = blocking_discussions_resolved == Some(false)
+            || detailed_merge_status == Some("discussions_not_resolved");
+        let cleared = blocking_discussions_resolved == Some(true)
+            || detailed_merge_status == Some("mergeable");
         match (confirmed, cleared) {
             (true, false) => Some(true),
             (false, true) => Some(false),

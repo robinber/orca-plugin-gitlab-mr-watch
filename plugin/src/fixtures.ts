@@ -17,6 +17,7 @@ export function report(changes: Partial<ScanReport> = {}): ScanReport {
     followed: 0,
     alerts: [],
     attention: [],
+    attentionTotal: 0,
     pending: 0,
     recipient: { state: 'notSelected' },
     errors: [],

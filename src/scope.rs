@@ -101,6 +101,12 @@ impl Reach {
             Self::Projects(projects) => projects.contains(&project),
         }
     }
+
+    /// Whether the person named `project`. Following everywhere names none: there, a review
+    /// request alone is not read whole, as before projects could be named.
+    pub(crate) fn names(&self, project: ProjectId) -> bool {
+        matches!(self, Self::Projects(projects) if projects.contains(&project))
+    }
 }
 
 /// The scope with its project paths resolved to the ids GitLab gave.

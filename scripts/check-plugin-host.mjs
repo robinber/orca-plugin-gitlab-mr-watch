@@ -177,6 +177,7 @@ for endpoint in "$@"; do :; done
 echo $$ >> "$here/glab.pids"
 echo "$*" >> "$here/glab.log"
 [ -f "$here/hang" ] && exec sleep 120
+[ -f "$here/down" ] && { echo 'HTTP 500' >&2; exit 1; }
 case "$endpoint" in
   user) echo '{"id":1,"username":"moi"}' ;;
   merge_requests*state=merged*sort=desc) echo '[]' ;;
@@ -222,7 +223,8 @@ const PINNED_MR = {
   state: 'opened',
   head_pipeline: null,
   merge_status: 'cannot_be_merged',
-  has_conflicts: true
+  has_conflicts: true,
+  blocking_discussions_resolved: true
 }
 const FAKE_ORCA = `#!/bin/sh
 here=$(dirname "$0")
@@ -568,7 +570,8 @@ async function checkScope() {
       {
         reference: 'autre/depot!40',
         url: 'https://gitlab.example/autre/depot/-/merge_requests/40',
-        problems: ['conflit de fusion']
+        problems: ['conflit de fusion'],
+        stale: false
       }
     ])
     const calls = read('glab.log')
@@ -597,6 +600,41 @@ async function checkScope() {
     assert.ok(sent.includes('une merge request que ton propriétaire suit.\n'), sent)
     assert.doesNotMatch(sent, /marqueur|type::bug/i)
     passed('news of a followed merge request of someone else reaches the bot, without GitLab text')
+
+    const listed = async () =>
+      (await worker.panel('watch.get')).lastScan.attention.map(({ reference, stale }) => [
+        reference,
+        stale
+      ])
+    sim.write('pinned.json', 'pas du JSON')
+    assert.match(await worker.command('scan-now'), /1 erreur/)
+    assert.deepEqual(await listed(), [['autre/depot!40', true]])
+    sim.write('down', '')
+    assert.match(await worker.command('scan-now'), /échec/)
+    const failed = (await worker.panel('watch.get')).lastScan
+    assert.equal(failed.status, 'failed')
+    assert.deepEqual(await listed(), [['autre/depot!40', true]])
+    assert.equal(typeof failed.attentionAt, 'number')
+    rmSync(join(sim.folder, 'down'))
+    passed('what needs the person stays shown as last known when a scan cannot read it')
+
+    sim.write('pinned.json', JSON.stringify({ ...PINNED_MR, blocking_discussions_resolved: false }))
+    sim.write('sent.log', '')
+    assert.match(await worker.command('scan-now'), /1 alerte envoyée/)
+    const told = read('sent.log')
+    assert.ok(
+      told.includes('--subject\nGitLab projet 9 MR !40 : discussions à résoudre avant la fusion\n'),
+      told
+    )
+    assert.ok(told.includes('projects/9/merge_requests/40/discussions\n'), told)
+    const { lastScan: blocked } = await worker.panel('watch.get')
+    assert.deepEqual(blocked.attention[0].problems, [
+      'conflit de fusion',
+      'discussions à résoudre avant la fusion'
+    ])
+    assert.equal(blocked.attention[0].stale, false)
+    assert.match(await worker.command('scan-now'), /0 alerte envoyée/)
+    passed('blocking discussions of a pin are told once and listed, without GitLab text')
 
     await worker.stop()
     worker = await startWorker(sim.root, data)

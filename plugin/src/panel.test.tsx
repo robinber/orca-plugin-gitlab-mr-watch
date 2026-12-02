@@ -110,3 +110,47 @@ test('starts scans and shows their results as the worker reports them', async ()
   assert.ok(shown.find({ text: /projet 3 !2/ }))
   assert.deepEqual(shown.errors, [])
 })
+
+const item = (reference: string, stale = false) => ({
+  reference,
+  url: `https://gitlab.example/${reference.replace('!', '/-/merge_requests/')}`,
+  problems: ['pipeline 7 en échec'],
+  stale
+})
+
+test('what the last scan could not read again is shown as last known, not dropped', async () => {
+  const lastScan = report({
+    status: 'partial',
+    attention: [item('g/p!1', true), item('g/p!2')],
+    attentionTotal: 2
+  })
+  const { panel: shown } = await open(view({ botId: 'id-alpha', lastScan }))
+  assert.ok(notice(shown, /1 MR n'a pas pu être relue : ses problèmes sont les derniers connus/))
+  assert.ok(shown.find({ type: 'ListItem', text: /pipeline 7 en échec — dernier état connu/ }))
+  assert.equal(shown.findAll({ type: 'ListItem', text: /dernier état connu/ }).length, 1)
+  assert.equal(shown.find({ text: /non listées? ici/ }), null)
+})
+
+test('a list cut short says how many merge requests it leaves out', async () => {
+  const lastScan = report({ attention: [item('g/p!1'), item('g/p!2')], attentionTotal: 5 })
+  const { panel: shown } = await open(view({ botId: 'id-alpha', lastScan }))
+  assert.ok(
+    shown.find({
+      text: /Et 3 autres MR non listées ici : tes MR et tes reviews passent en premier/
+    })
+  )
+  assert.equal(notice(shown, /Liste incomplète|Dernier état connu/), null)
+})
+
+test('after a failed scan, the list of the last scan that read it is shown as such', async () => {
+  const lastScan = report({
+    status: 'failed',
+    errors: ['glab absent'],
+    attention: [item('g/p!1', true)],
+    attentionTotal: 1,
+    attentionAt: Date.now() - 600_000
+  })
+  const { panel: shown } = await open(view({ botId: 'id-alpha', lastScan }))
+  assert.ok(notice(shown, /Le dernier scan a échoué : voici la liste du dernier scan abouti/))
+  assert.ok(shown.find({ type: 'ListItem', text: /dernier état connu/ }))
+})

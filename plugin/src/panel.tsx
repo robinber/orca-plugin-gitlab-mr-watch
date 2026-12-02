@@ -114,7 +114,7 @@ function Content({ view }: { view: WatchView }) {
         <Spinner label={view.running === 'live' ? 'Scan en cours' : 'Scan à blanc en cours'} />
       )}
       <LastScan view={view} />
-      <ToHandle attention={view.lastScan?.attention ?? []} />
+      {view.lastScan && <ToHandle report={view.lastScan} />}
       {view.host !== '' && <ScopeCard view={view} onSaved={(saved) => set(watch, saved)} />}
       {view.lastDryRun && <DryRun report={view.lastDryRun} />}
     </Stack>
@@ -293,30 +293,67 @@ function Alerts({ alerts }: { alerts: Alert[] }) {
   )
 }
 
-/** What still needs the person at the last scan, alerted only when it appeared. */
-function ToHandle({ attention }: { attention: Attention[] }) {
+/**
+ * What still needs the person, alerted only when it appeared. What the last scan could not read
+ * again is shown as last known rather than dropped, and what the list leaves out is counted.
+ */
+function ToHandle({ report }: { report: ScanReport }) {
+  const attention = report.attention ?? []
   if (attention.length === 0) {
     return null
   }
+  const hidden = Math.max(0, (report.attentionTotal ?? 0) - attention.length)
+  const stale = attention.filter((item) => item.stale).length
   return (
     <Card
       title="À traiter"
       description="Encore vrai au dernier scan ; chaque problème n'est alerté qu'à son apparition."
     >
-      <List>
-        {attention.map((item) => {
-          const { url } = item
-          return (
-            <ListItem
-              key={item.reference}
-              title={item.reference}
-              description={item.problems.join(', ')}
-              icon="warning"
-              {...(url ? { onPress: () => shell.openExternal(url) } : {})}
-            />
+      <Stack gap="sm">
+        {report.attentionAt !== undefined ? (
+          <Callout tone="warning" title="Dernier état connu">
+            <Text>
+              Le dernier scan a échoué : voici la liste du dernier scan abouti,{' '}
+              <RelativeTime at={report.attentionAt} />, à confirmer au prochain.
+            </Text>
+          </Callout>
+        ) : (
+          stale > 0 && (
+            <Callout tone="warning" title="Liste incomplète">
+              {stale > 1
+                ? `${stale} MR n'ont pas pu être relues : leurs problèmes sont les derniers connus.`
+                : "1 MR n'a pas pu être relue : ses problèmes sont les derniers connus."}
+            </Callout>
           )
-        })}
-      </List>
+        )}
+        <List>
+          {attention.map((item) => (
+            <AttentionItem key={item.reference} item={item} />
+          ))}
+        </List>
+        {hidden > 0 && (
+          <Text muted size="sm">
+            {`Et ${plural(hidden, 'autre MR non listée', 'autres MR non listées')} ici : tes MR et tes reviews passent en premier.`}
+          </Text>
+        )}
+      </Stack>
     </Card>
   )
+}
+
+function AttentionItem({ item }: { item: Attention }) {
+  const { url } = item
+  const problems = item.problems.join(', ')
+  return (
+    <ListItem
+      title={item.reference}
+      description={item.stale ? `${problems} — dernier état connu` : problems}
+      icon={item.stale ? 'info' : 'warning'}
+      {...(url ? { onPress: () => shell.openExternal(url) } : {})}
+    />
+  )
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count > 1 ? many : one}`
 }

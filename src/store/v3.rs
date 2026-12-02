@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::domain::MrId;
 use crate::merges::MergeLog;
-use crate::watch::{Known, PendingAlert, ReviewState, Targets, WatchState, WatchedMr};
+use crate::watch::{Known, PendingAlert, ReviewState, WatchState, WatchedMr};
 
 pub(super) const FORMAT_VERSION: u32 = 3;
 /// Format 3 without approvals and merges.
@@ -43,8 +43,8 @@ impl State {
             watched,
             reviews: self.reviews,
             merges: self.merges,
-            targets: Targets::default(),
             outbox: self.outbox,
+            ..WatchState::default()
         }
     }
 }

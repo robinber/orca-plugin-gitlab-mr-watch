@@ -151,6 +151,33 @@ test('a failing engine is shown and keeps the count of waiting alerts', async ()
   assert.ok(after.nextScanAt, 'the next scan is planned')
 })
 
+test('a failed scan keeps what needed the person, as last known, until a scan reads it', async () => {
+  const engine = fakeEngine()
+  const attention = [{ reference: 'g/p!1', url: null, problems: ['conflit de fusion'] }]
+  const lastScan = report({ finishedAt: 1_000, attention, attentionTotal: 3 })
+  const mounted = await start(engine, { lastScan })
+  await mounted.request('watch.scan', { mode: 'live' })
+  engine.started[0]?.finish(new Error('moteur absent'))
+  await settle()
+  const failed = (await mounted.request('watch.get')).lastScan
+  assert.equal(failed?.status, 'failed')
+  assert.deepEqual(failed?.attention, [{ ...attention[0], stale: true }])
+  assert.deepEqual([failed?.attentionTotal, failed?.attentionAt], [3, 1_000])
+
+  await mounted.request('watch.scan', { mode: 'live' })
+  engine.started[1]?.finish(report({ status: 'failed', errors: ['glab absent'] }))
+  await settle()
+  const again = (await mounted.request('watch.get')).lastScan
+  assert.deepEqual(again?.attention, failed?.attention)
+  assert.equal(again?.attentionAt, 1_000, 'still from the scan that read it')
+
+  await mounted.request('watch.scan', { mode: 'live' })
+  engine.started[2]?.finish(report())
+  await settle()
+  const read = (await mounted.request('watch.get')).lastScan
+  assert.deepEqual([read?.attention, read?.attentionAt], [[], undefined], 'resolved meanwhile')
+})
+
 test('a busy engine does not hide the last scan nor retry at once', async () => {
   const engine = fakeEngine()
   const mounted = await start(engine, { lastScan: report({ finishedAt: 1_000 }) })

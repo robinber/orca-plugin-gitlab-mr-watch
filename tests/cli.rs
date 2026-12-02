@@ -930,9 +930,11 @@ fn a_scope_reads_projects_and_pins_by_their_encoded_paths_and_starts_silently() 
         json!([{
             "reference": "autre/depot!40",
             "url": "https://gitlab.example/autre/depot/-/merge_requests/40",
-            "problems": ["conflit de fusion"]
+            "problems": ["conflit de fusion"],
+            "stale": false
         }])
     );
+    assert_eq!(report["attentionTotal"], json!(1));
     assert_no_free_text(&report.to_string());
     assert!(!bench.path("sent.log").exists());
     let log = bench.read("glab.log");

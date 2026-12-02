@@ -21,7 +21,9 @@ use crate::report::{
 };
 use crate::scope::{Coverage, Scope};
 use crate::store::{self, ScanLock, Store, StoreError};
-use crate::watch::{Alert, Known, Observation, PendingAlert, Planned, Reading, WatchState};
+use crate::watch::{
+    ATTENTION_LIMIT, Alert, Known, Observation, PendingAlert, Planned, Reading, WatchState,
+};
 
 /// Merge requests read at the same time.
 const PARALLEL_READS: usize = 4;
@@ -76,13 +78,16 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             return Err(ScanError::Cancelled);
         }
         let counts = state.counts(&coverage, &observation, me.id);
+        let gaps = state.gaps(&observation);
         let baseline = state.is_first_reading(&observation);
         for alert in state.observe(observation, &coverage, me.id, self.now_ms) {
             state.enqueue(alert);
         }
-        let attention = state
-            .attention(self.now_ms)
+        let attention = state.attention(&coverage, &gaps, self.now_ms);
+        let attention_total = attention.len();
+        let attention = attention
             .into_iter()
+            .take(ATTENTION_LIMIT)
             .map(|attention| AttentionReport {
                 reference: attention.mr.label(),
                 url: attention.mr.address(self.host),
@@ -91,6 +96,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
                     .into_iter()
                     .map(message::problem)
                     .collect(),
+                stale: attention.stale,
             })
             .collect();
 
@@ -121,6 +127,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             followed: counts.followed,
             alerts,
             attention,
+            attention_total,
             pending,
             recipient,
             errors,
@@ -145,6 +152,7 @@ impl<G: GitLab, O: Orca> Scan<'_, G, O> {
             followed: 0,
             alerts: Vec::new(),
             attention: Vec::new(),
+            attention_total: 0,
             pending: 0,
             recipient: self
                 .bot

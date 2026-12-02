@@ -126,10 +126,12 @@ export async function startService(orca: OrcaWorkerApi, engine: Engine): Promise
     if (report.status === 'busy') {
       return
     }
-    // A failed scan could not count the alerts of its host that wait; they still do.
+    // A failed scan could not count the alerts of its host that wait, nor read what needs the
+    // person: both stay as last known.
+    const previous = lastScanOf(report.host)
     const kept =
       report.status === 'failed'
-        ? { ...report, pending: lastScanOf(report.host)?.pending ?? 0 }
+        ? { ...report, pending: previous?.pending ?? 0, ...lastKnownAttention(previous) }
         : report
     const others = lastScans.filter((scan) => scan.host !== report.host)
     lastScans = [kept, ...others].slice(0, KEPT_HOSTS)
@@ -259,6 +261,21 @@ function failedReport(host: string, mode: ScanMode, error: string): ScanReport {
     pending: 0,
     recipient: { state: 'notSelected' },
     errors: [error]
+  }
+}
+
+/** What needed the person at an earlier scan, marked as not confirmed since. */
+function lastKnownAttention(
+  previous: ScanReport | null
+): Pick<ScanReport, 'attention' | 'attentionTotal' | 'attentionAt'> {
+  const attention = (previous?.attention ?? []).map((item) => ({ ...item, stale: true }))
+  if (!previous || attention.length === 0) {
+    return { attention: [], attentionTotal: 0 }
+  }
+  return {
+    attention,
+    attentionTotal: Math.max(previous.attentionTotal ?? 0, attention.length),
+    attentionAt: previous.attentionAt ?? previous.finishedAt
   }
 }
 

@@ -67,7 +67,8 @@ Sans dépôt nommé, le suivi couvre tes MR et les reviews qu'on te demande sur 
 la 0.5.0. Le panneau ajoute :
 
 - **Des dépôts**, par leur chemin `groupe/projet` ou le lien d'une de leurs pages. Dès qu'un dépôt est
-  nommé, tes MR et tes demandes de review ne sont suivies que dans les dépôts nommés. L'option
+  nommé, tes MR et tes demandes de review ne sont suivies que dans les dépôts nommés. Une MR d'un
+  autre qui t'y demande une review y est alors suivie en entier, tant que tu en es relecteur. L'option
   « Toutes les MR du dépôt » y suit aussi les MR des autres, éventuellement limitées à un label.
 - **Des MR épinglées**, par leur lien ou `groupe/projet!12`, suivies où qu'elles soient, même hors des
   dépôts nommés et même si tu n'en es ni l'auteur ni relecteur.
@@ -79,24 +80,39 @@ pas est signalé à chaque scan et ne suit rien.
 
 ## Ce qui est suivi
 
-Pour chaque MR ouverte suivie : nouveaux commentaires des autres, nouvelles approbations, nouvelle
-demande de changements d'un relecteur, pipeline de tête en échec, conflit de fusion confirmé par
-GitLab. S'y ajoutent :
+Une MR est suivie en entier quand elle est à toi, épinglée, dans un dépôt suivi pour « Toutes les MR »,
+ou quand elle te demande une review dans un dépôt que tu as nommé. Pour chacune, tant qu'elle est
+ouverte : nouveaux commentaires des autres, nouvelles approbations, nouvelle demande de changements
+d'un relecteur, pipeline de tête en échec, conflit de fusion confirmé par GitLab, discussions qui
+bloquent la fusion. S'y ajoutent :
 
-- **La fusion** d'une MR suivie, quelle que soit la personne qui fusionne, toi compris. Commentaires,
-  approbations et pipeline sont lus une dernière fois et partent dans le même message. Une MR fermée
-  sans fusion ne donne pas d'alerte et sort du suivi.
-- **Les reviews qu'on te demande** : nouvelle demande, ou demande répétée après ta review.
+- **La fusion** d'une de tes MR, quelle que soit la personne qui fusionne, toi compris, et celle d'une
+  MR épinglée ou d'un dépôt suivi pour « Toutes les MR ». Commentaires, approbations et pipeline sont
+  lus une dernière fois et partent dans le même message. Une MR fermée sans fusion ne donne pas
+  d'alerte et sort du suivi.
+- **Les reviews qu'on te demande** : nouvelle demande, ou demande répétée après ta review. Sans dépôt
+  nommé, comme avant la 0.5.0, une MR qui te demande une review n'est lue que pour cela, pas pour ses
+  commentaires ni ses problèmes. Quand tu n'en es plus relecteur, elle sort du suivi, sauf si une
+  épingle ou un dépôt suivi en entier l'y garde ; si on te la redemande, son état est relevé sans
+  alerte.
 
 Une approbation compte dès qu'une personne l'a donnée dans GitLab, que les règles du projet soient
 satisfaites ou non ; sur la MR d'un autre, la tienne n'est pas une nouveauté. Un problème qui dure ne
 part qu'une fois : il repart s'il disparaît puis revient (pipeline relancé qui échoue de nouveau,
 conflit résolu puis revenu, relecteur qui redemande des changements après une nouvelle review). Un
-conflit ne compte que lorsque GitLab a vérifié la MR ; un état en cours de calcul ne résout rien. Le
-premier scan d'un hôte est silencieux sur tout ce qui existe déjà.
+conflit ne compte que lorsque GitLab a vérifié la MR ; un état en cours de calcul ne résout rien. Les
+discussions bloquantes viennent de `blocking_discussions_resolved` dans le détail de la MR, déjà lu,
+complété par `detailed_merge_status` : elles ne comptent que dans un dépôt qui exige de résoudre les
+discussions avant la fusion, et une réponse absente ou contradictoire ne résout rien. Le premier scan
+d'un hôte est silencieux sur tout ce qui existe déjà.
 
-Le panneau liste sous « À traiter » les MR qui, au dernier scan, attendent ta review ou ont un pipeline
-en échec, un conflit ou des demandes de changements, même déjà signalées ou relevées en silence.
+Le panneau liste sous « À traiter » les MR qui attendent ta review ou ont un pipeline en échec, un
+conflit, des discussions bloquantes ou des demandes de changements, même déjà signalées ou relevées
+en silence. Tes MR et tes reviews passent en premier ; au-delà de 100, le panneau dit combien il en
+laisse de côté. Une MR qu'un scan n'a pas pu relire, parce qu'une liste ou une lecture a échoué, reste
+affichée avec ses derniers problèmes connus et la mention « dernier état connu ». Un scan qui échoue
+entièrement garde la liste du dernier scan abouti, signalée comme telle. Une MR résolue, fermée,
+fusionnée, sortie de sa liste ou dont la cible a été retirée disparaît au premier scan qui le constate.
 
 Les nouveautés d'une MR partent dans un seul message : types et nombres de changements, identifiants
 numériques, et lien vérifié pour l'instance configurée. Le bot traite ce message comme une demande
@@ -114,20 +130,26 @@ déplacer ce dossier refait un premier relevé.
   si elle rouvre.
 - L'ordre exact des événements entre deux scans : le message les regroupe.
 - La MR d'un autre, dans un dépôt suivi en entier, ouverte puis fusionnée ou fermée entre deux scans.
-- Les discussions non résolues : l'API ne les expose pas de façon fiable à ce coût, elles ne sont pas
-  suivies. Les demandes de changements viennent de l'état des relecteurs que donne GitLab ; une
-  instance qui ne le fournit pas n'en signale aucune.
+- La fusion d'une MR que tu relis seulement : elle sort de la liste de tes reviews sans message.
+- Les discussions non résolues qui ne bloquent pas la fusion, le nombre de discussions et leurs
+  auteurs : seul l'état bloquant de la MR est lu, sans requête de plus. Les demandes de changements
+  viennent de l'état des relecteurs que donne GitLab ; une instance qui ne le fournit pas n'en
+  signale aucune.
 - Plus d'un label par dépôt : le filtre en prend un seul.
 
-Les fusions, elles, se rattrapent : après un arrêt ou une lecture en échec, toutes celles survenues
-depuis sont signalées. Si la dernière lecture d'une MR fusionnée échoue, la fusion part quand même et
-la lecture est retentée pendant 24 heures.
+Les fusions de tes MR, elles, se rattrapent : après un arrêt ou une lecture en échec, toutes celles
+survenues depuis sont signalées. Si la dernière lecture d'une MR fusionnée échoue, la fusion part
+quand même et la lecture est retentée pendant 24 heures. Celle d'une MR épinglée part dès qu'une
+lecture de l'épingle réussit. Celle d'une MR d'un autre dans un dépôt suivi en entier part si une
+lecture la confirme dans les 24 heures qui suivent sa sortie de la liste ; au-delà, elle sort du suivi
+sans message.
 
 ## Mettre à jour
 
 La version 0.5.0 convertit l'état de la 0.4.0 au format 4 à son premier scan. Les alertes en attente
 sont gardées et partent avec leur formulation d'origine ; le suivi de tes MR continue sans nouveau
-relevé. Les conflits et demandes de changements déjà présents restent silencieux. La 0.4.0 refuse de
+relevé. Les conflits, discussions bloquantes et demandes de changements déjà présents restent
+silencieux. La 0.4.0 refuse de
 lire le format 4, sans le modifier : pour y revenir, déplace le dossier d'état.
 
 La version 0.4.0 convertit l'état de la 0.3.0 au format 3 à son premier scan. Les alertes en attente

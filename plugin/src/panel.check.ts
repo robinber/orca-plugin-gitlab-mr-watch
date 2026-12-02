@@ -103,5 +103,24 @@ export default defineCheck({
         ]
       })
     })
+  ),
+  attentionLastKnown: scenario(
+    view({
+      botId: 'id-alpha',
+      lastScan: report({
+        status: 'failed',
+        errors: ['glab : HTTP 500'],
+        attention: [
+          {
+            reference: 'groupe/projet!12',
+            url: 'https://gitlab.example/groupe/projet/-/merge_requests/12',
+            problems: ['discussions à résoudre avant la fusion'],
+            stale: true
+          }
+        ],
+        attentionTotal: 3,
+        attentionAt: Date.now() - 15 * 60_000
+      })
+    })
   )
 })

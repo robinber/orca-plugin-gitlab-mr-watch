@@ -369,6 +369,8 @@ struct MrDetailDto {
     has_conflicts: Option<bool>,
     #[serde(default)]
     detailed_merge_status: Option<String>,
+    #[serde(default)]
+    blocking_discussions_resolved: Option<bool>,
 }
 
 impl MrDetailDto {
@@ -380,6 +382,10 @@ impl MrDetailDto {
             conflict: MrDetail::conflict_from_gitlab(
                 self.merge_status.as_deref(),
                 self.has_conflicts,
+                self.detailed_merge_status.as_deref(),
+            ),
+            blocking_discussions: MrDetail::blocking_from_gitlab(
+                self.blocking_discussions_resolved,
                 self.detailed_merge_status.as_deref(),
             ),
         }
@@ -529,7 +535,8 @@ mod tests {
                 author: None,
                 state: None,
                 pipeline: None,
-                conflict: None
+                conflict: None,
+                blocking_discussions: None,
             }
         );
         let read = detail(
@@ -589,6 +596,39 @@ mod tests {
     }
 
     #[test]
+    fn blocking_discussions_count_only_when_gitlab_tells() {
+        let blocking = |fields: &str| {
+            detail(&format!(r#"{{"head_pipeline":null{fields}}}"#)).blocking_discussions
+        };
+        for confirmed in [
+            r#","blocking_discussions_resolved":false"#,
+            r#","detailed_merge_status":"discussions_not_resolved""#,
+            r#","blocking_discussions_resolved":false,"detailed_merge_status":"not_approved""#,
+            r#","blocking_discussions_resolved":false,"detailed_merge_status":"discussions_not_resolved""#,
+        ] {
+            assert_eq!(blocking(confirmed), Some(true), "{confirmed}");
+        }
+        for cleared in [
+            r#","blocking_discussions_resolved":true"#,
+            r#","blocking_discussions_resolved":true,"detailed_merge_status":"not_approved""#,
+            r#","detailed_merge_status":"mergeable""#,
+        ] {
+            assert_eq!(blocking(cleared), Some(false), "{cleared}");
+        }
+        for unknown in [
+            "",
+            r#","blocking_discussions_resolved":null"#,
+            r#","detailed_merge_status":"not_approved""#,
+            r#","detailed_merge_status":"conflict""#,
+            r#","detailed_merge_status":"checking""#,
+            r#","blocking_discussions_resolved":true,"detailed_merge_status":"discussions_not_resolved""#,
+            r#","blocking_discussions_resolved":false,"detailed_merge_status":"mergeable""#,
+        ] {
+            assert_eq!(blocking(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
     fn reviewers_tell_progress_and_requested_changes() {
         let reviewers: Vec<ReviewerDto> = parse_pages(
             br#"[{"user":{"id":5},"state":"requested_changes"},{"user":{"id":6},"state":"unreviewed"},{"user":{"id":7},"state":"reviewed"}]"#,
@@ -616,5 +656,6 @@ mod tests {
         assert_eq!(detail.author, Some(UserId(1)));
         assert_eq!(detail.state, Some(MrState::Merged));
         assert_eq!(detail.conflict, Some(false));
+        assert_eq!(detail.blocking_discussions, None);
     }
 }

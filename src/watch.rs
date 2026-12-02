@@ -3,8 +3,8 @@
 //! The first successful reading of anything is its baseline and is silent. A reading that
 //! failed leaves what was known untouched, so the next scan compares against the same facts.
 //!
-//! A merge request is watched once, whatever brings it: being the user's own, a project followed
-//! for everyone, or a pin. When no target brings it any more, it is forgotten, so naming that
+//! A merge request is watched once, whatever brings it: being the user's own, asking their review
+//! in a project they named, a project followed for everyone, or a pin. When no target brings it any more, it is forgotten, so naming that
 //! target again starts with a silent baseline instead of the history of the time in between.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,8 +26,8 @@ pub(crate) const NAMED_IDS: usize = 5;
 const RETENTION_MS: u64 = 180 * 24 * 60 * 60 * 1000;
 /// How long a merge request gone from a followed project's listing is read again to learn why.
 const DEPARTURE_MS: u64 = 24 * 60 * 60 * 1000;
-/// Merge requests the report lists as needing attention, at most.
-pub(crate) const ATTENTION_LIMIT: usize = 50;
+/// Merge requests the report lists as needing attention, at most; it tells how many there are.
+pub(crate) const ATTENTION_LIMIT: usize = 100;
 
 /// A fact that may not have been read: ever, in [`WatchState`], or by one scan, in an
 /// [`Observation`].
@@ -108,6 +108,8 @@ impl Reached {
 pub(crate) enum Source {
     /// The user opened it.
     Mine,
+    /// It asks the user's review, in a project they named.
+    Review,
     /// Its project is followed for everyone.
     Project(ProjectId),
     /// It is pinned.
@@ -140,6 +142,13 @@ pub(crate) struct WatchedMr {
     changes_requested: Known<BTreeSet<UserId>>,
     #[serde(default)]
     state: Known<MrState>,
+    /// Whether unresolved discussions block its merge. Absent from the first states of format 4.
+    #[serde(default)]
+    blocking_discussions: Known<bool>,
+    /// Whether the last listings able to tell held it: one that failed tells nothing. Absent
+    /// from the first states of format 4, hence not shown until a listing holds it again.
+    #[serde(default)]
+    present: bool,
     /// Last scan a listing or a pin held it.
     last_seen_ms: u64,
 }
@@ -242,6 +251,9 @@ pub(crate) struct News {
     pub(crate) changes_requested: BTreeSet<UserId>,
     #[serde(default)]
     pub(crate) conflict: bool,
+    /// Absent from the first states of format 4.
+    #[serde(default)]
+    pub(crate) blocking_discussions: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +289,7 @@ impl News {
         self.merged |= later.merged;
         self.changes_requested.extend(later.changes_requested);
         self.conflict |= later.conflict;
+        self.blocking_discussions |= later.blocking_discussions;
     }
 }
 
@@ -293,6 +306,10 @@ pub(crate) struct PendingAlert {
 pub(crate) struct Attention {
     pub(crate) mr: MrRef,
     pub(crate) problems: Vec<Problem>,
+    /// The user opened it or is asked to review it.
+    pub(crate) own: bool,
+    /// The scan could not read it again: its problems are the last ones known.
+    pub(crate) stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +318,31 @@ pub(crate) enum Problem {
     ChangesRequested(usize),
     FailedPipeline(PipelineId),
     Conflict,
+    BlockingDiscussions,
+}
+
+/// What one scan could not read: what it does not show there is not known to be gone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Gaps {
+    authored: bool,
+    reviews: bool,
+    projects: BTreeSet<ProjectId>,
+    /// The merge requests of the pins whose reading failed, as earlier readings named them.
+    pins: BTreeSet<MrId>,
+    /// Merge requests whose reading failed in part.
+    readings: BTreeSet<MrId>,
+}
+
+impl Gaps {
+    /// Whether the listing that brings `id` through `source` failed.
+    fn hides(&self, source: Source, id: MrId) -> bool {
+        match source {
+            Source::Mine => self.authored,
+            Source::Review => self.reviews,
+            Source::Project(project) => self.projects.contains(&project),
+            Source::Pin => self.pins.contains(&id),
+        }
+    }
 }
 
 /// How many open merge requests one scan found within its coverage.
@@ -383,6 +425,35 @@ impl WatchState {
                 _ => self.targets.pins.get(pin).copied(),
             })
             .collect()
+    }
+
+    /// What `observation` could not read, before [`WatchState::observe`] records it.
+    pub(crate) fn gaps(&self, observation: &Observation) -> Gaps {
+        let failed = |listing: &Known<Vec<OpenMr>>| !listing.is_known();
+        Gaps {
+            authored: failed(&observation.authored),
+            reviews: failed(&observation.reviews),
+            projects: observation
+                .projects
+                .iter()
+                .filter(|(_, listed)| failed(listed))
+                .map(|(project, _)| *project)
+                .collect(),
+            pins: observation
+                .pins
+                .iter()
+                .filter(|(_, read)| !read.is_known())
+                .filter_map(|(pin, _)| self.targets.pins.get(pin).copied())
+                .collect(),
+            readings: observation
+                .readings
+                .iter()
+                .filter(|reading| {
+                    !reading.reviewers.is_known() || (reading.activity && !reading.is_whole())
+                })
+                .map(|reading| reading.mr.id)
+                .collect(),
+        }
     }
 
     /// Whether `observation` reads anything for the first time, hence silently: the user's own
@@ -523,7 +594,8 @@ impl WatchState {
                     coverage.personal.covers(open.mr.project_id) || pinned.contains(&open.mr.id);
                 // A review the user asked of themselves is on a merge request already watched.
                 if is_reached && open.author != me {
-                    add(&open.mr, Some(open.author), None, false);
+                    let is_followed = coverage.personal.names(open.mr.project_id);
+                    add(&open.mr, Some(open.author), None, is_followed);
                 }
             }
         }
@@ -539,14 +611,7 @@ impl WatchState {
         now_ms: u64,
     ) -> Vec<Alert> {
         let pinned = self.pinned(coverage, &observation);
-        let Observation {
-            authored,
-            reviews,
-            merged,
-            projects,
-            pins,
-            readings,
-        } = observation;
+        let gaps = self.gaps(&observation);
         let mut news = Gathered::default();
         // A merge request unknown until it merged is compared like those opened meanwhile.
         let authored_before = self.authored.clone();
@@ -557,15 +622,14 @@ impl WatchState {
             .map(|(id, _)| *id)
             .collect();
 
-        self.follow(
-            authored,
-            &projects,
-            pins,
-            coverage,
-            &pinned,
-            &authored_before,
-            now_ms,
-        );
+        self.follow(&observation, coverage, &pinned, &gaps, me, now_ms);
+        let Observation {
+            reviews,
+            merged,
+            projects,
+            readings,
+            ..
+        } = observation;
 
         let merged_now = self.record_merges(merged, now_ms);
         let mut concluded = BTreeMap::new();
@@ -623,27 +687,23 @@ impl WatchState {
 
     /// Records the targets of `coverage` and watches what the listings and pins bring, forgetting
     /// what nothing brings any more.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the parts of one observation, taken apart once by its caller"
-    )]
     fn follow(
         &mut self,
-        authored: Known<Vec<OpenMr>>,
-        projects: &BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
-        pins: BTreeMap<Pin, Known<PinnedMr>>,
+        observation: &Observation,
         coverage: &Coverage,
         pinned: &BTreeSet<MrId>,
-        authored_before: &Known<Option<MrId>>,
+        gaps: &Gaps,
+        me: UserId,
         now_ms: u64,
     ) {
+        let pins = &observation.pins;
         self.targets
             .projects
             .retain(|project, _| coverage.everyone.contains_key(project));
         self.targets
             .pins
             .retain(|pin, _| coverage.pins.contains(pin));
-        for (pin, read) in &pins {
+        for (pin, read) in pins {
             if let Known::Yes(pinned) = read {
                 self.targets.pins.insert(pin.clone(), pinned.mr.id);
             }
@@ -658,8 +718,16 @@ impl WatchState {
                 _ => None,
             })
             .collect();
-        let brought = self.bring(authored, projects, pins, coverage, authored_before);
-        self.forget_unbrought(coverage, pinned, &brought);
+        let brought = self.bring(observation, coverage, me);
+        self.forget_unbrought(coverage, pinned, gaps, &brought);
+        for (id, entry) in &mut self.watched {
+            // Gone from every listing able to tell, it no longer needs the user.
+            if !brought.contains_key(id)
+                && !entry.sources.iter().any(|source| gaps.hides(*source, *id))
+            {
+                entry.present = false;
+            }
+        }
         for (id, found) in brought {
             let entry = self.watched.entry(id).or_insert_with(|| {
                 if found.is_new {
@@ -670,6 +738,7 @@ impl WatchState {
             });
             entry.sources.extend(found.sources);
             entry.mr = Some(found.mr);
+            entry.present = true;
             entry.last_seen_ms = now_ms;
             // So a merge after a first reading that failed is still news.
             if found.is_open {
@@ -687,12 +756,11 @@ impl WatchState {
     /// newest of each listing.
     fn bring(
         &mut self,
-        authored: Known<Vec<OpenMr>>,
-        projects: &BTreeMap<ProjectId, Known<Vec<OpenMr>>>,
-        pins: BTreeMap<Pin, Known<PinnedMr>>,
+        observation: &Observation,
         coverage: &Coverage,
-        authored_before: &Known<Option<MrId>>,
+        me: UserId,
     ) -> BTreeMap<MrId, Brought> {
+        let authored_before = &self.authored.clone();
         let mut brought: BTreeMap<MrId, Brought> = BTreeMap::new();
         let mut bring = |mr: &MrRef, source: Source, is_new: bool| {
             let found = brought.entry(mr.id).or_insert_with(|| Brought {
@@ -706,7 +774,7 @@ impl WatchState {
             // A pin's reading tells its state itself; a listing of open ones tells it is open.
             found.is_open |= source != Source::Pin;
         };
-        if let Known::Yes(listed) = authored {
+        if let Known::Yes(listed) = &observation.authored {
             // Those outside the coverage count too: when it widens, they are not new.
             let newest = listed.iter().map(|open| open.mr.id).max();
             let before = match authored_before {
@@ -714,7 +782,7 @@ impl WatchState {
                 Known::No => None,
             };
             self.authored = Known::Yes(before.max(newest));
-            for open in &listed {
+            for open in listed {
                 if coverage.personal.covers(open.mr.project_id) {
                     bring(
                         &open.mr,
@@ -724,7 +792,15 @@ impl WatchState {
                 }
             }
         }
-        for (project, listed) in projects {
+        // What came before the review request is history, like any target newly named.
+        if let Known::Yes(listed) = &observation.reviews {
+            for open in listed {
+                if open.author != me && coverage.personal.names(open.mr.project_id) {
+                    bring(&open.mr, Source::Review, false);
+                }
+            }
+        }
+        for (project, listed) in &observation.projects {
             let Known::Yes(listed) = listed else {
                 continue;
             };
@@ -741,7 +817,7 @@ impl WatchState {
                 .projects
                 .insert(*project, before.flatten().max(newest));
         }
-        for read in pins.into_values() {
+        for read in observation.pins.values() {
             if let Known::Yes(pinned) = read {
                 bring(&pinned.mr, Source::Pin, false);
             }
@@ -749,11 +825,12 @@ impl WatchState {
         brought
     }
 
-    /// Drops the sources that `coverage` no longer names.
+    /// Drops the sources that `coverage` no longer names, and the review requests withdrawn.
     fn forget_unbrought(
         &mut self,
         coverage: &Coverage,
         pinned: &BTreeSet<MrId>,
+        gaps: &Gaps,
         brought: &BTreeMap<MrId, Brought>,
     ) {
         for (id, entry) in &mut self.watched {
@@ -767,6 +844,13 @@ impl WatchState {
                 Source::Mine => project.map_or(coverage.personal == Reach::Everywhere, |project| {
                     coverage.personal.covers(project)
                 }),
+                Source::Review => {
+                    let is_asked = gaps.reviews
+                        || brought
+                            .get(id)
+                            .is_some_and(|found| found.sources.contains(&Source::Review));
+                    is_asked && project.is_some_and(|project| coverage.personal.names(project))
+                }
                 Source::Project(project) => coverage.everyone.contains_key(project),
                 Source::Pin => pinned.contains(id),
             });
@@ -813,7 +897,8 @@ impl WatchState {
             entry
         });
         entry.mr = Some(reading.mr.clone());
-        let own = entry.sources.contains(&Source::Mine) || author == Some(me);
+        let opened = entry.sources.contains(&Source::Mine) || author == Some(me);
+        let own = opened || entry.sources.contains(&Source::Review);
         let Reading {
             mr,
             detail,
@@ -831,13 +916,16 @@ impl WatchState {
             if let Some(conflict) = detail.conflict {
                 news.conflict = entry.observe_conflict(conflict);
             }
+            if let Some(blocking) = detail.blocking_discussions {
+                news.blocking_discussions = entry.observe_blocking_discussions(blocking);
+            }
             if let Some(state) = detail.state {
                 news.merged = entry.observe_state(state);
             }
         }
         if let Known::Yes(mut approvals) = approvals {
             // The user's own approval is news only on their own merge request.
-            if !own {
+            if !opened {
                 approvals.retain(|approval| approval.approver != me);
             }
             news.approvals = entry.observe_approvals(&approvals);
@@ -868,7 +956,7 @@ impl WatchState {
                 Source::Project(project) => {
                     !(is_listed_without(projects.get(project), *id) && (is_told || is_late))
                 }
-                Source::Mine | Source::Pin => true,
+                Source::Mine | Source::Review | Source::Pin => true,
             });
         }
     }
@@ -944,48 +1032,61 @@ impl WatchState {
         found
     }
 
-    /// The merge requests a listing or pin held at the scan of `now_ms` and that need the user,
-    /// at most [`ATTENTION_LIMIT`], oldest first.
-    pub(crate) fn attention(&self, now_ms: u64) -> Vec<Attention> {
+    /// The merge requests within `coverage` that need the user after the scan of `now_ms`, which
+    /// could not read `gaps`; theirs first. Those the scan could not read again keep their last
+    /// known problems, marked stale; those it read without problems, or that left a listing able
+    /// to tell, are not there.
+    pub(crate) fn attention(
+        &self,
+        coverage: &Coverage,
+        gaps: &Gaps,
+        now_ms: u64,
+    ) -> Vec<Attention> {
         let mut found: BTreeMap<MrId, Attention> = BTreeMap::new();
+        let mut add = |mr: &MrRef, problems: Vec<Problem>, own: bool, stale: bool| {
+            let attention = found.entry(mr.id).or_insert_with(|| Attention {
+                mr: mr.clone(),
+                problems: Vec::new(),
+                own: false,
+                stale: false,
+            });
+            attention.problems.extend(problems);
+            attention.own |= own;
+            attention.stale |= stale;
+        };
         if let Known::Yes(reviews) = &self.reviews {
+            let reached = Reached {
+                reach: coverage.personal.clone(),
+                pins: self.pinned(coverage, &Observation::default()),
+            };
             for entry in reviews.values() {
-                let is_awaited = entry.requested
-                    && entry.last_seen_ms == now_ms
-                    && entry.progress != Known::Yes(ReviewProgress::Submitted);
-                if let (true, Some(mr)) = (is_awaited, &entry.mr) {
-                    found
-                        .entry(mr.id)
-                        .or_insert_with(|| Attention {
-                            mr: mr.clone(),
-                            problems: Vec::new(),
-                        })
-                        .problems
-                        .push(Problem::ReviewAwaited);
+                let is_awaited =
+                    entry.requested && entry.progress != Known::Yes(ReviewProgress::Submitted);
+                if let (true, Some(mr)) = (is_awaited, &entry.mr)
+                    && reached.holds(mr)
+                {
+                    let stale = entry.last_seen_ms != now_ms || gaps.readings.contains(&mr.id);
+                    add(mr, vec![Problem::ReviewAwaited], true, stale);
                 }
             }
         }
-        for entry in self.watched.values() {
+        for (id, entry) in &self.watched {
             let Some(mr) = &entry.mr else {
                 continue;
             };
             let is_open = matches!(entry.state, Known::Yes(MrState::Opened) | Known::No);
-            if entry.last_seen_ms != now_ms || !is_open {
+            let problems = entry.problems();
+            if !entry.present || !is_open || entry.sources.is_empty() || problems.is_empty() {
                 continue;
             }
-            let problems = entry.problems();
-            if !problems.is_empty() {
-                found
-                    .entry(mr.id)
-                    .or_insert_with(|| Attention {
-                        mr: mr.clone(),
-                        problems: Vec::new(),
-                    })
-                    .problems
-                    .extend(problems);
-            }
+            let own =
+                entry.sources.contains(&Source::Mine) || entry.sources.contains(&Source::Review);
+            let stale = entry.last_seen_ms != now_ms || gaps.readings.contains(id);
+            add(mr, problems, own, stale);
         }
-        found.into_values().take(ATTENTION_LIMIT).collect()
+        let mut found: Vec<Attention> = found.into_values().collect();
+        found.sort_by_key(|attention| (!attention.own, attention.mr.id));
+        found
     }
 }
 
@@ -1011,6 +1112,8 @@ impl WatchedMr {
             conflict: Known::Yes(false),
             changes_requested: Known::Yes(BTreeSet::new()),
             state: Known::Yes(MrState::Opened),
+            blocking_discussions: Known::Yes(false),
+            present: true,
             last_seen_ms: now_ms,
         }
     }
@@ -1026,6 +1129,8 @@ impl WatchedMr {
             conflict: Known::No,
             changes_requested: Known::No,
             state: Known::No,
+            blocking_discussions: Known::No,
+            present: true,
             last_seen_ms: now_ms,
         }
     }
@@ -1044,6 +1149,9 @@ impl WatchedMr {
         }
         if self.conflict == Known::Yes(true) {
             problems.push(Problem::Conflict);
+        }
+        if self.blocking_discussions == Known::Yes(true) {
+            problems.push(Problem::BlockingDiscussions);
         }
         problems
     }
@@ -1086,6 +1194,13 @@ impl WatchedMr {
     fn observe_conflict(&mut self, conflict: bool) -> bool {
         let before = std::mem::replace(&mut self.conflict, Known::Yes(conflict));
         conflict && before == Known::Yes(false)
+    }
+
+    /// Like a conflict: news when blocking discussions follow a reading that found none, so one
+    /// that lasts is not news again and one that comes back after a resolution is.
+    fn observe_blocking_discussions(&mut self, blocking: bool) -> bool {
+        let before = std::mem::replace(&mut self.blocking_discussions, Known::Yes(blocking));
+        blocking && before == Known::Yes(false)
     }
 
     /// A merge is news when it follows a state known to be another. It is final: a late replica
@@ -1198,6 +1313,7 @@ mod tests {
             state: Some(MrState::Opened),
             pipeline,
             conflict: None,
+            blocking_discussions: None,
         }
     }
 
@@ -1960,10 +2076,14 @@ mod tests {
         ]);
         let (alerts, plan) = scan.run(&mut state);
         assert_eq!(alerts, []);
-        assert_eq!(planned_ids(&plan), [(10, true), (20, false)]);
+        assert_eq!(
+            planned_ids(&plan),
+            [(10, true), (20, true)],
+            "a review request in a project named is read whole"
+        );
         assert_eq!(
             state.watched.keys().map(|id| id.0).collect::<Vec<_>>(),
-            [10]
+            [10, 20]
         );
     }
 
@@ -2031,7 +2151,11 @@ mod tests {
             Some(Some(true)),
             "the pin's own reading is reused"
         );
-        let attention = state.attention(NOW);
+        let attention = state.attention(
+            &coverage(Some(&[3]), &[], &["g/p!40"]),
+            &Gaps::default(),
+            NOW,
+        );
         assert_eq!(attention.len(), 1);
         assert_eq!(
             attention[0].problems,
@@ -2045,7 +2169,16 @@ mod tests {
             !alerts[0].news.conflict,
             "an unchecked state resolves nothing"
         );
-        assert_eq!(state.attention(NOW).len(), 1);
+        assert_eq!(
+            state
+                .attention(
+                    &coverage(Some(&[3]), &[], &["g/p!40"]),
+                    &Gaps::default(),
+                    NOW
+                )
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2067,6 +2200,133 @@ mod tests {
         assert!(!see(None));
         assert!(see(Some(true)), "back");
         assert!(!see(Some(true)));
+    }
+
+    #[test]
+    fn blocking_discussions_are_news_when_confirmed_and_an_unknown_answer_resolves_nothing() {
+        let mut state = WatchState::default();
+        let mut see = |blocking: Option<bool>| -> (bool, Vec<Problem>) {
+            let reading = with_detail(authored(10, &[], None), |detail| {
+                detail.blocking_discussions = blocking;
+            });
+            let alerts = see_authored(&mut state, vec![reading]);
+            let told = alerts
+                .first()
+                .is_some_and(|alert| alert.news.blocking_discussions);
+            let shown = state.attention(&Coverage::default(), &Gaps::default(), NOW);
+            (
+                told,
+                shown.into_iter().flat_map(|one| one.problems).collect(),
+            )
+        };
+        let blocked = vec![Problem::BlockingDiscussions];
+        assert_eq!(see(None), (false, vec![]), "nothing known");
+        assert_eq!(see(Some(true)), (false, blocked.clone()), "baseline");
+        assert_eq!(see(None), (false, blocked.clone()), "still the last known");
+        assert_eq!(see(Some(true)), (false, blocked.clone()), "it lasts");
+        assert_eq!(see(Some(false)), (false, vec![]), "resolved");
+        assert_eq!(see(None), (false, vec![]));
+        assert_eq!(see(Some(true)), (true, blocked.clone()), "back");
+        assert_eq!(see(Some(true)), (false, blocked));
+    }
+
+    #[test]
+    fn a_review_request_in_a_project_named_is_watched_while_asked() {
+        let mut state = WatchState::default();
+        let asked = |notes: &[u64]| {
+            let (open, reading) = review(20, Known::Yes(ReviewProgress::Awaiting));
+            let whole = Reading {
+                reviewers: reading.reviewers,
+                ..others(20, 3, notes)
+            };
+            (open, whole)
+        };
+        let see = |state: &mut WatchState, mine: Option<&[u64]>, reviews| {
+            let mut scan = Scan::through(coverage(mine, &[], &[]));
+            scan.reviews = reviews;
+            scan.run(state)
+        };
+        let watched = |state: &WatchState| state.watched.keys().map(|id| id.0).collect::<Vec<_>>();
+        let (alerts, plan) = see(&mut state, Some(&[3]), Some(vec![asked(&[200])]));
+        assert_eq!((alerts, planned_ids(&plan)), (vec![], vec![(20, true)]));
+        let (alerts, _) = see(&mut state, Some(&[3]), Some(vec![asked(&[200, 201])]));
+        assert_eq!(comment_ids(&alerts), [201]);
+        assert!(!alerts[0].followed, "the user is asked");
+
+        let (alerts, plan) = see(&mut state, Some(&[3]), None);
+        assert_eq!((alerts, plan), (vec![], vec![]), "the listing failed");
+        assert_eq!(watched(&state), [20], "kept until a listing tells");
+        let gaps = Gaps {
+            reviews: true,
+            ..Gaps::default()
+        };
+        let shown = state.attention(&coverage(Some(&[3]), &[], &[]), &gaps, NOW + 1);
+        assert_eq!(
+            shown
+                .iter()
+                .map(|one| (one.problems.clone(), one.stale))
+                .collect::<Vec<_>>(),
+            [(vec![Problem::ReviewAwaited], true)],
+            "the review still awaited, as last known"
+        );
+
+        see(&mut state, Some(&[3]), Some(vec![]));
+        assert_eq!(watched(&state), [] as [u64; 0], "no longer asked");
+        let (alerts, _) = see(&mut state, Some(&[3]), Some(vec![asked(&[200, 201, 202])]));
+        assert_eq!(
+            alerts[0].news.review_request,
+            Some(ReviewRequestKind::First)
+        );
+        assert_eq!(
+            alerts[0].news.comments.total, 0,
+            "asked again, silently read"
+        );
+
+        let (_, plan) = see(&mut state, None, Some(vec![asked(&[200, 201, 202])]));
+        assert_eq!(planned_ids(&plan), [(20, false)], "everywhere, as in 0.4.0");
+        assert_eq!(watched(&state), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn attention_keeps_what_a_failed_listing_hides_and_drops_what_one_shows_gone() {
+        let mut state = WatchState::default();
+        let failing = |id| Reading {
+            detail: Known::Yes(open_detail(ME, Some(pipeline(6, "failed")))),
+            ..authored(id, &[], None)
+        };
+        let covered = Coverage::default();
+        see_authored(&mut state, vec![failing(10), failing(11)]);
+        let shown = |state: &WatchState, gaps: &Gaps, now| {
+            state
+                .attention(&covered, gaps, now)
+                .into_iter()
+                .map(|one| (one.mr.id.0, one.stale))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown(&state, &Gaps::default(), NOW),
+            [(10, false), (11, false)]
+        );
+
+        let later = NOW + 60_000;
+        let observation = Observation::default();
+        let gaps = state.gaps(&observation);
+        state.observe(observation, &covered, ME, later);
+        assert_eq!(shown(&state, &gaps, later), [(10, true), (11, true)]);
+
+        let even_later = later + 60_000;
+        let observation = Observation {
+            authored: Known::Yes(listing(&[failing(10)])),
+            readings: vec![unread(10)],
+            ..Observation::default()
+        };
+        let gaps = state.gaps(&observation);
+        state.observe(observation, &covered, ME, even_later);
+        assert_eq!(
+            shown(&state, &gaps, even_later),
+            [(10, true)],
+            "11 left the listing; 10 could not be read"
+        );
     }
 
     #[test]
@@ -2294,10 +2554,14 @@ mod tests {
             scan.reviews = Some(vec![(open, review_in(21, ELSEWHERE, Known::No).1)]);
             scan.run(state).0
         };
+        let covered = coverage(Some(&[3]), &[], &["g/p!21"]);
         assert_eq!(see(&mut state, ReviewProgress::Awaiting), [], "history");
-        assert_eq!(state.attention(NOW)[0].problems, [Problem::ReviewAwaited]);
+        assert_eq!(
+            state.attention(&covered, &Gaps::default(), NOW)[0].problems,
+            [Problem::ReviewAwaited]
+        );
         assert_eq!(see(&mut state, ReviewProgress::Submitted), []);
-        assert_eq!(state.attention(NOW).len(), 0);
+        assert_eq!(state.attention(&covered, &Gaps::default(), NOW).len(), 0);
         let alerts = see(&mut state, ReviewProgress::Awaiting);
         assert_eq!(
             alerts[0].news.review_request,
