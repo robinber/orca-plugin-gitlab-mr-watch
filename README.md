@@ -188,8 +188,9 @@ sans message.
 
 La version 0.7.0 reprend tel quel l'état écrit par la 0.5.0 ou la 0.6.0 : les alertes en attente sont
 gardées et le suivi continue sans nouveau relevé. Elle ne lit plus l'état d'une version plus ancienne :
-le scan échoue en le disant, sans modifier l'état ni rien envoyer. Déplace alors le dossier d'état : le
-scan suivant refait un premier relevé, sans alerte, et laisse de côté les alertes qui attendaient.
+le scan échoue en le disant, sans modifier l'état ni rien envoyer. Déplace alors uniquement le fichier
+`state.json` que l'erreur nomme : le scan suivant de ce compte refait un premier relevé, sans alerte, et
+les alertes qui attendaient dans ce fichier restent dans le fichier déplacé.
 
 La version 0.6.0 garde le format d'état 4 et ajoute le réglage « Exclure les dépôts archivés ». Un
 périmètre enregistré par la 0.5.0, qui ne dit rien du réglage, l'active : les MR des dépôts archivés
